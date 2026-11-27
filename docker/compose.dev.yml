@@ -1,0 +1,9 @@
+# Local build instead of pulling the image. From the repo root:
+#   docker compose -f docker/docker-compose.yml -f docker/compose.dev.yml up -d --build
+# (./services and ./data are then created under docker/, git-ignored)
+services:
+  mulvcm:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: mulvcm:dev

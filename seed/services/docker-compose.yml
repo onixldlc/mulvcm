@@ -1,0 +1,78 @@
+# Managed by MulVCM (Compose tab). One folder per connector in ./connectors/<name>/:
+#   Dockerfile  how the connector image is built (usually FROM a ready image)
+#   .env        its credentials / config
+#   nginx/      optional conf.d of its nginx sidecar (MulVCM → Proxies, hot reload)
+#
+# Convention: container_name == connector folder name. MulVCM relies on it to link
+# an openconnect connector's .env (OC_SERVER=...) to its container.
+#
+# Other stacks reach the sidecars over the `mulvcm-edge` network:
+#   networks: { mulvcm-edge: { external: true } }
+#   proxy_pass http://corp-openvpn:80;
+#
+# Fill a connector's .env before starting it; an unconfigured VPN image exits and restarts.
+name: mulvcm-services
+
+services:
+  # --- OpenVPN via OpnSOCKS (openvpn + microsocks, non-interactive) ---------------
+  corp-openvpn:
+    build: ./connectors/corp-openvpn
+    image: mulvcm/corp-openvpn:local
+    container_name: corp-openvpn
+    env_file: ./connectors/corp-openvpn/.env
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [mulvcm-edge]
+    ports:
+      - "11080:1080"   # SOCKS5 into the corp VPN
+      - "18081:80"     # corp-openvpn-nginx (shares this netns, so its ports are published here)
+    restart: unless-stopped
+
+  corp-openvpn-nginx:
+    image: docker.io/library/nginx:alpine
+    container_name: corp-openvpn-nginx
+    network_mode: "service:corp-openvpn"
+    depends_on: [corp-openvpn]
+    volumes:
+      - ./connectors/corp-openvpn/nginx:/etc/nginx/conf.d:ro
+    restart: unless-stopped
+
+  # --- openconnect: started + answered (cert pin / OTP) from MulVCM → VPNs -----------
+  # credentials live in ./connectors/lab-openconnect/.env, read by MulVCM only
+  lab-openconnect:
+    build: ./connectors/lab-openconnect
+    image: mulvcm/lab-openconnect:local
+    container_name: lab-openconnect
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [mulvcm-edge]
+    ports:
+      - "12080:1080"   # SOCKS5
+      - "18082:80"     # lab-openconnect-nginx
+    restart: unless-stopped
+
+  lab-openconnect-nginx:
+    image: docker.io/library/nginx:alpine
+    container_name: lab-openconnect-nginx
+    network_mode: "service:lab-openconnect"
+    depends_on: [lab-openconnect]
+    volumes:
+      - ./connectors/lab-openconnect/nginx:/etc/nginx/conf.d:ro
+    restart: unless-stopped
+
+  # --- SSH via sshSOCKS (ssh -D + microsocks): SOCKS only, no sidecar --------------
+  # (it does not route its netns through SSH, so an nginx sidecar would not reach the far side)
+  jump-ssh:
+    build: ./connectors/jump-ssh
+    image: mulvcm/jump-ssh:local
+    container_name: jump-ssh
+    env_file: ./connectors/jump-ssh/.env
+    cap_add: [NET_ADMIN]
+    networks: [mulvcm-edge]
+    ports:
+      - "13080:1080"   # SOCKS5 through the SSH jump host
+    restart: unless-stopped
+
+networks:
+  mulvcm-edge:
+    name: mulvcm-edge

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MulVCM</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>MulVCM</h1>
+    <nav>
+      <button data-tab="vpn" class="active">VPNs</button>
+      <button data-tab="proxies">Proxies</button>
+      <button data-tab="files">Files</button>
+      <button data-tab="compose">Compose</button>
+    </nav>
+    <span class="spacer"></span>
+    <span id="conn" class="conn">offline</span>
+    <button id="notify-btn" title="Browser notifications when a VPN waits for input">Notify</button>
+  </header>
+
+  <main>
+    <section id="tab-vpn" class="tab active">
+      <aside>
+        <div class="aside-head"><b>Connections</b><button id="vpn-new">+ New</button></div>
+        <ul id="vpn-list" class="list"></ul>
+      </aside>
+      <div class="pane" id="vpn-pane"><p class="empty">Select or create a connection.</p></div>
+    </section>
+
+    <section id="tab-proxies" class="tab">
+      <aside>
+        <div class="aside-head"><b>nginx sidecars</b><button id="sc-refresh">↻</button></div>
+        <ul id="sc-list" class="list tree"></ul>
+      </aside>
+      <div class="pane">
+        <div class="toolbar">
+          <span id="sc-title" class="grow mono">Pick a config file on the left.</span>
+          <button id="sc-new" disabled>+ New conf</button>
+          <button id="sc-test" disabled>nginx -t</button>
+          <button id="sc-reload" disabled>Reload</button>
+          <button id="sc-save" class="primary" disabled>Save &amp; reload</button>
+        </div>
+        <textarea id="sc-content" class="editor" spellcheck="false" placeholder="Sidecars are nginx containers that bind-mount config from the workspace into /etc/nginx. Run them with network_mode: service:&lt;vpn&gt; to reach hosts behind that VPN."></textarea>
+        <pre id="sc-out" class="term small"></pre>
+      </div>
+    </section>
+
+    <section id="tab-files" class="tab">
+      <aside>
+        <div class="aside-head"><b>Workspace</b><button id="file-refresh">↻</button><button id="file-new">+ New</button></div>
+        <ul id="file-list" class="list tree"></ul>
+      </aside>
+      <div class="pane">
+        <div class="toolbar">
+          <input id="file-path" class="grow" placeholder="path/in/workspace (e.g. vpn/Dockerfile)">
+          <button id="file-save" class="primary">Save</button>
+          <button id="file-rename">Rename</button>
+          <button id="file-delete" class="danger">Delete</button>
+          <span id="file-extra"></span>
+        </div>
+        <textarea id="file-content" spellcheck="false" placeholder="Pick a file on the left or create a new one."></textarea>
+        <div id="file-status" class="status"></div>
+      </div>
+    </section>
+
+    <section id="tab-compose" class="tab">
+      <aside>
+        <div class="aside-head"><b>Jobs</b></div>
+        <ul id="job-list" class="list"></ul>
+      </aside>
+      <div class="pane">
+        <div class="toolbar">
+          <select id="compose-file" class="grow"></select>
+          <button data-compose="up -d --build" class="primary">up -d --build</button>
+          <button data-compose="down">down</button>
+          <button data-compose="ps -a">ps</button>
+          <button data-compose="build">build</button>
+          <button data-compose="pull">pull</button>
+          <button data-compose="logs --tail=200">logs</button>
+        </div>
+        <form class="toolbar" id="compose-form">
+          <span class="label">compose</span>
+          <input id="compose-args" class="grow" placeholder="restart nginx-corp   ·   up -d vpn-lab   ·   config">
+          <button>Run</button>
+        </form>
+        <form class="toolbar" id="docker-form">
+          <span class="label">docker</span>
+          <input id="docker-args" class="grow" placeholder="ps -a   ·   logs opnsocks-corp   ·   exec vpn-lab ip route">
+          <button>Run</button>
+        </form>
+        <div class="toolbar"><span id="job-head" class="grow mono"></span><button id="job-kill" class="danger" hidden>Kill</button></div>
+        <pre id="job-log" class="term"></pre>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="dlg-token">
+    <form method="dialog" id="token-form">
+      <h3>Access token</h3>
+      <p>Open the link printed in the mulvcm container log (<code>…/?t=TOKEN</code>), or paste the token:</p>
+      <input id="token-input" autocomplete="off">
+      <menu><button class="primary">Use token</button></menu>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-profile">
+    <form method="dialog" id="profile-form" class="grid">
+      <h3 id="profile-title">Connection</h3>
+      <p id="profile-envnote" class="status" hidden></p>
+      <label>Name <input name="name" placeholder="corp"></label>
+      <label>Server <input name="server" placeholder="vpn.example.com/group" required></label>
+      <label>Protocol
+        <select name="protocol">
+          <option value="anyconnect">anyconnect (Cisco / ocserv)</option>
+          <option value="gp">gp (GlobalProtect)</option>
+          <option value="nc">nc (Juniper)</option>
+          <option value="pulse">pulse (Pulse / Ivanti)</option>
+          <option value="f5">f5</option>
+          <option value="fortinet">fortinet</option>
+          <option value="array">array</option>
+        </select>
+      </label>
+      <label>Container <input name="container" list="containers" placeholder="vpn-lab (empty = run inside mulvcm)"></label>
+      <datalist id="containers"></datalist>
+      <label>Username <input name="user" autocomplete="off"></label>
+      <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+      <label class="check"><input type="checkbox" name="clearPassword"> forget stored password</label>
+      <label>Auth group <input name="authgroup" placeholder="optional"></label>
+      <label>Pinned cert <input name="servercert" placeholder="pin-sha256:… (filled when you trust a cert)"></label>
+      <label>TOTP secret <input name="totpSecret" type="password" autocomplete="off" placeholder="base32 or otpauth://… — optional, auto-answers OTP"></label>
+      <label class="check"><input type="checkbox" name="clearTotp"> forget stored TOTP secret</label>
+      <label>Extra args <input name="extraArgs" placeholder="--useragent=AnyConnect --no-dtls"></label>
+      <label class="check"><input type="checkbox" name="autoStart"> start when mulvcm starts</label>
+      <label class="check"><input type="checkbox" name="autoRestart"> restart when openconnect exits</label>
+      <label class="check"><input type="checkbox" name="autoTrustCert"> auto-pin unknown certs (no confirmation)</label>
+      <menu>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="save" class="primary">Save</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,37 @@
+# MulVCM — the only file you need to deploy.
+#
+#   mkdir mulvcm && cd mulvcm && <put this file here as docker-compose.yml>
+#   docker compose up -d
+#   docker logs mulvcm          # prints http://localhost:8080/?t=<token>
+#
+# First start creates ./services/ next to this file:
+#   services/docker-compose.yml     all connectors + nginx sidecars (MulVCM → Compose)
+#   services/connectors/<name>/     Dockerfile + .env (+ nginx/) per connector
+# and ./data/ (login token, saved connections).
+#
+# Podman: create the dirs first (`mkdir services data`) and set
+#   DOCKER_SOCK=/run/user/$(id -u)/podman/podman.sock   (rootless)
+#   DOCKER_SOCK=/run/podman/podman.sock                 (rootful)
+name: mulvcm
+
+services:
+  mulvcm:
+    image: ghcr.io/onixldlc/mulvcm:latest
+    container_name: mulvcm
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      TOKEN: ${TOKEN:-auto}
+      # MulVCM finds the host path of ./services itself; set this only if that fails
+      # (e.g. you gave the container a custom hostname)
+      # HOST_WORKSPACE: /abs/host/path/to/services
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - ./services:/services
+      - ./data:/data
+    # only needed for connections with an empty "container" (openconnect inside MulVCM)
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
