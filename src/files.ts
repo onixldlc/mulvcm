@@ -70,7 +70,14 @@ export async function writeText(rel: string, content: string): Promise<void> {
   if (abs === WORKSPACE) throw new HttpError(400, "path required");
   await mkdirOwned(path.dirname(abs));
   await fs.writeFile(abs, content, "utf8");
+  if (isSecretFile(abs)) await fs.chmod(abs, 0o600);
   await matchOwner(abs);
+}
+
+/** .env files, keys and VPN configs carry credentials: owner-only. */
+function isSecretFile(abs: string): boolean {
+  const b = path.basename(abs);
+  return b === ".env" || b.endsWith(".env") || /\.(key|pem|ovpn|conf\.secret)$/.test(b) || /^id_[a-z0-9]+$/.test(b);
 }
 
 // ------------------------------------------------------------- ownership

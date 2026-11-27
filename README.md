@@ -165,13 +165,24 @@ own; if that needs an OTP it waits on the card. The tab title counts waiting con
 | `DOCKER_BIN` | `docker` | CLI used for `exec`, `ps`, `inspect`, `build` |
 | `COMPOSE_CMD` | `$DOCKER_BIN compose` | e.g. `podman-compose` |
 
-## Notes / not verified
+## Notes / tested
 
-- Type-checked. Exercised against fake `openconnect` / `docker` scripts: cert → pin →
-  restart → password → TOTP → connected → clean stop; connector `.env` linking + pin
-  write-back; sidecar save / `nginx -t` / revert. **Not yet run on a real engine, VPN or nginx.**
-- Unverified: the host-path symlink trick relies on compose not resolving symlinks in its
-  project path; `vpnc` package on alpine 3.18 (base of `onixldlc/microsocks`).
+- Run end to end on rootless podman 4.9.3 (compat socket, Docker Compose v5) against lab
+  servers: openvpn (OpnSOCKS), sshd (sshSOCKS), ocserv with password + TOTP (openconnect 9.12).
+  Verified: deploy + seed + host-path trick, connector builds, self-signed cert → pin →
+  `OC_SERVERCERT` written → restart, password auto, OTP typed from the UI card, wrong OTP →
+  401 → re-prompt, `OC_TOTP_SECRET` auto-fill, SOCKS through each tunnel, sidecar save /
+  `nginx -t` revert / host port through the tunnel. Not tested: a real FortiGate/Cisco head-end.
+- **Podman engine** (detected from `docker version`), two workarounds kick in:
+  - podman reports network *names* as `NetworkID`, so compose recreated every container on
+    every `up`. Compose jobs go through a small socket shim (`/run/mulvcm/docker.sock`) that
+    rewrites them to real IDs.
+  - podman won't remove a container while a sidecar shares its netns. Before `up`/`create`
+    MulVCM removes the sidecars of containers compose will recreate (from `--dry-run`; with
+    `--build`/`--pull` all of them) and lets compose recreate them. The job log says which.
+- The openconnect connector uses alpine 3.21 with only the microsocks binary copied from
+  `onixldlc/microsocks`: openconnect on alpine 3.18 fails with
+  `Error relocating /usr/lib/libpskc.so.0: xmlSecCryptoAppKeyLoad: symbol not found`.
 - Secrets (`.env`, `profiles.json`) are plaintext, mode 600; base64 is encoding, not encryption.
 - Stop sends `SIGINT` (clean logout) to openconnect *inside* the container via `pkill`;
   start kills any orphan from a previous MulVCM run. Stopping MulVCM disconnects its

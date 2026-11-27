@@ -15,6 +15,13 @@ export interface JobInfo {
   running: boolean;
 }
 
+export interface JobOptions {
+  /** extra environment for the command */
+  env?: Record<string, string>;
+  /** lines shown in the log before the command line */
+  notes?: string[];
+}
+
 /** One-shot command (compose up, docker build, ...) with streamed output. */
 export class Job extends EventEmitter {
   readonly id = randomUUID().slice(0, 8);
@@ -24,12 +31,13 @@ export class Job extends EventEmitter {
   exitCode: number | null = null;
   private readonly child: ChildProcess;
 
-  constructor(readonly title: string, readonly cmd: string[], readonly cwd: string) {
+  constructor(readonly title: string, readonly cmd: string[], readonly cwd: string, opts: JobOptions = {}) {
     super();
+    for (const n of opts.notes ?? []) this.log.push(`${n}\n`);
     this.log.push(`$ ${cmd.map(quoteArg).join(" ")}\n`);
     this.child = spawn(cmd[0], cmd.slice(1), {
       cwd,
-      env: { ...process.env, COMPOSE_PROGRESS: "plain", BUILDKIT_PROGRESS: "plain" },
+      env: { ...process.env, COMPOSE_PROGRESS: "plain", BUILDKIT_PROGRESS: "plain", ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.child.stdout!.setEncoding("utf8").on("data", (d: string) => this.log.push(d));
@@ -68,8 +76,8 @@ export class Job extends EventEmitter {
 export class JobManager extends EventEmitter {
   private readonly jobs = new Map<string, Job>();
 
-  run(title: string, cmd: string[], cwd: string): Job {
-    const job = new Job(title, cmd, cwd);
+  run(title: string, cmd: string[], cwd: string, opts?: JobOptions): Job {
+    const job = new Job(title, cmd, cwd, opts);
     this.jobs.set(job.id, job);
     job.on("end", () => this.emit("change", job.info()));
     this.emit("change", job.info());

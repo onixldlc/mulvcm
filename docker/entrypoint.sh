@@ -24,6 +24,8 @@ if [ ! -e "$WS/docker-compose.yml" ]; then
     fi
     cp -r "$item" "$WS/$name"
     chown -R "$owner" "$WS/$name"
+    # credentials: owner-only
+    find "$WS/$name" -name .env -exec chmod 600 {} +
     echo "mulvcm:   + $name"
   done
 fi

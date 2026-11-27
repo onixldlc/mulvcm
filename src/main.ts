@@ -7,6 +7,7 @@ import { COMPOSE_CMD, DATA_DIR, DOCKER_BIN, HOST, PORT, STATIC_DIR, TOKEN_SETTIN
 import * as files from "./files.js";
 import { readJson, Router, sendJson, sse, type Ctx } from "./http.js";
 import { JobManager } from "./jobs.js";
+import { composeDockerHost, prepareCompose } from "./podman.js";
 import * as sidecars from "./sidecars.js";
 import { effective, syncConnectors } from "./connectors.js";
 import { readEnvSync } from "./files.js";
@@ -182,8 +183,12 @@ r.on("GET", "/api/compose/files", () => files.composeFiles());
 r.on("POST", "/api/compose", async ({ req }) => {
   const body = await readJson<{ file?: string; args?: unknown }>(req);
   const abs = files.resolveSafe(String(body.file ?? ""));
-  const args = argList(body.args);
-  const job = jobs.run(`compose ${args.join(" ")} (${files.relPath(abs)})`, [...COMPOSE_CMD, "-f", abs, ...args], path.dirname(abs));
+  const dockerHost = await composeDockerHost();
+  const { args, notes } = await prepareCompose(COMPOSE_CMD, abs, argList(body.args), dockerHost);
+  const job = jobs.run(`compose ${args.join(" ")} (${files.relPath(abs)})`, [...COMPOSE_CMD, "-f", abs, ...args], path.dirname(abs), {
+    env: dockerHost ? { DOCKER_HOST: dockerHost } : {},
+    notes,
+  });
   return job.info();
 });
 r.on("POST", "/api/docker", async ({ req }) => {
@@ -276,6 +281,7 @@ server.listen(PORT, HOST, () => {
   console.log(`mulvcm: workspace=${WORKSPACE} data=${DATA_DIR} docker=${DOCKER_BIN} compose="${COMPOSE_CMD.join(" ")}"`);
   console.log(`mulvcm: open http://localhost:${PORT}/?t=${TOKEN}`);
   vpn.autoStart();
+  void composeDockerHost();
 });
 
 let shuttingDown = false;
