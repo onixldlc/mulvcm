@@ -248,7 +248,7 @@ function renderVpnHead(p: ProfileView): void {
   const bits = [
     `<span>server <b>${esc(p.server)}</b></span>`,
     `<span>${esc(p.protocol)}</span>`,
-    `<span>in <b>${esc(p.container || "mulvcm (local)")}</b></span>`,
+    `<span>in <b>${esc(p.container)}</b></span>`,
     s.ip ? `<span>ip <b>${esc(s.ip)}</b></span>` : "",
     s.since ? `<span>up ${ago(s.since)}</span>` : "",
     p.servercert ? `<span title="${esc(p.servercert)}">pinned <b>${esc(p.servercert.slice(0, 22))}…</b> <a href="#" id="clear-pin">clear</a></span>` : "",

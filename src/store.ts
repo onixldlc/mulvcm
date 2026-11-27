@@ -7,7 +7,7 @@ import { HttpError } from "./util.js";
 export interface Profile {
   id: string;
   name: string;
-  /** Container to `exec` openconnect in. Empty = run inside the mulvcm container. */
+  /** Container to `exec` openconnect in (required). */
   container: string;
   server: string;
   protocol: string;

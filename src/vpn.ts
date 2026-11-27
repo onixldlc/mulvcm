@@ -154,6 +154,7 @@ export class Session extends EventEmitter {
       this.clearRestartTimer();
       const p = this.profile();
       if (!p.server) throw new HttpError(400, "profile has no server");
+      if (!p.container) throw new HttpError(400, "profile has no container");
       this.stopRequested = false;
       this.restartAfterExit = false;
       this.answered = { user: false, password: false, group: false };
@@ -167,12 +168,10 @@ export class Session extends EventEmitter {
 
       // A previous mulvcm run may have left an orphan openconnect in the container
       // (killing `docker exec` does not kill the process inside). One tunnel per netns.
-      if (this.container) await this.signalRemote("KILL");
+      await this.signalRemote("KILL");
 
       const args = buildArgs(p);
-      const cmd = this.container
-        ? [DOCKER_BIN, "exec", "-i", this.container, "openconnect", ...args]
-        : ["openconnect", ...args];
+      const cmd = [DOCKER_BIN, "exec", "-i", this.container, "openconnect", ...args];
       this.note(`$ ${cmd.map(quoteArg).join(" ")}`);
 
       const child = spawn(cmd[0], cmd.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
@@ -217,13 +216,12 @@ export class Session extends EventEmitter {
   private async interrupt(): Promise<void> {
     const child = this.child;
     if (!child) return;
-    if (this.container) await this.signalRemote("INT");
-    else child.kill("SIGINT");
+    await this.signalRemote("INT");
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = setTimeout(() => {
       if (this.child !== child) return;
       this.note("openconnect did not exit after SIGINT, killing");
-      if (this.container) void this.signalRemote("KILL");
+      void this.signalRemote("KILL");
       child.kill("SIGKILL");
     }, 8000);
   }

@@ -9,9 +9,9 @@ RUN npx tsc -p tsconfig.json
 RUN npx tsc -p tsconfig.web.json
 RUN cp web/index.html web/style.css dist/web/
 
-# ---- runtime: node + docker/compose CLI + openconnect (for "local" profiles) ----
+# ---- runtime: node + docker/compose CLI ----
 FROM docker.io/library/node:22-alpine
-RUN apk add --no-cache docker-cli docker-cli-compose openconnect vpnc tini
+RUN apk add --no-cache docker-cli docker-cli-compose tini
 WORKDIR /app
 COPY --from=build /src/dist ./dist
 # first-start content of /services (copied by the entrypoint only when missing)

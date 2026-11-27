@@ -30,8 +30,3 @@ services:
       - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./services:/services
       - ./data:/data
-    # only needed for connections with an empty "container" (openconnect inside MulVCM)
-    cap_add:
-      - NET_ADMIN
-    devices:
-      - /dev/net/tun:/dev/net/tun

@@ -116,8 +116,8 @@ and reads `OC_SERVER`, `OC_PROTOCOL`, `OC_USER`, `OC_PASSWORD`, `OC_AUTHGROUP`,
 over the connection form. **Trust & pin** writes `OC_SERVERCERT` back into that `.env`.
 Remove the folder (or its `OC_SERVER` line) to remove the connection.
 
-Connections can also be made by hand in the VPNs tab (stored in `data/profiles.json`); an
-empty *Container* runs openconnect inside MulVCM itself.
+Connections can also be made by hand in the VPNs tab (stored in `data/profiles.json`);
+*Container* is the connector container openconnect is exec'd into.
 
 Adding a connector: new folder in `connectors/` with a `Dockerfile` + `.env`, a service in
 `services/docker-compose.yml` (plus an `*-nginx` sidecar if you want HTTP into it), `up -d`.
