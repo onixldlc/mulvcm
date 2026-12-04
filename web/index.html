@@ -11,11 +11,13 @@
     <h1>MulVCM</h1>
     <nav>
       <button data-tab="vpn" class="active">VPNs</button>
-      <button data-tab="proxies">Proxies</button>
       <button data-tab="files">Files</button>
-      <button data-tab="compose">Compose</button>
+      <!-- Proxies and Compose are parked until the connector flow settles -->
+      <button data-tab="proxies" hidden>Proxies</button>
+      <button data-tab="compose" hidden>Compose</button>
     </nav>
     <span class="spacer"></span>
+    <span id="engine" class="conn" hidden></span>
     <span id="conn" class="conn">offline</span>
     <button id="notify-btn" title="Browser notifications when a VPN waits for input">Notify</button>
   </header>
@@ -54,13 +56,14 @@
       </aside>
       <div class="pane">
         <div class="toolbar">
-          <input id="file-path" class="grow" placeholder="path/in/workspace (e.g. vpn/Dockerfile)">
+          <input id="file-path" class="grow" autocomplete="off" placeholder="path/in/workspace (e.g. vpn/Dockerfile)">
           <button id="file-save" class="primary">Save</button>
           <button id="file-rename">Rename</button>
           <button id="file-delete" class="danger">Delete</button>
           <span id="file-extra"></span>
         </div>
-        <textarea id="file-content" spellcheck="false" placeholder="Pick a file on the left or create a new one."></textarea>
+        <div id="file-editor" hidden></div>
+        <textarea id="file-content" spellcheck="false" autocomplete="off" placeholder="Pick a file on the left or create a new one."></textarea>
         <div id="file-status" class="status"></div>
       </div>
     </section>
@@ -109,9 +112,15 @@
     <form method="dialog" id="profile-form" class="grid">
       <h3 id="profile-title">Connection</h3>
       <p id="profile-envnote" class="status" hidden></p>
-      <label>Name <input name="name" placeholder="corp"></label>
+      <label>Name <input name="name" placeholder="corp" title="Shown as you type it. The folder, the compose service and the docker image use the lowercase form, so names that differ only in case are the same connection." required></label>
+      <label>VPN type
+        <select name="type">
+          <option value="openconnect">openconnect (Cisco AnyConnect, GlobalProtect, …)</option>
+          <option value="openvpn">openvpn (.ovpn config file)</option>
+        </select>
+      </label>
       <label>Server <input name="server" placeholder="vpn.example.com/group" required></label>
-      <label>Protocol
+      <label id="row-protocol">Protocol
         <select name="protocol">
           <option value="anyconnect">anyconnect (Cisco / ocserv)</option>
           <option value="gp">gp (GlobalProtect)</option>
@@ -122,19 +131,17 @@
           <option value="array">array</option>
         </select>
       </label>
-      <label>Container <input name="container" list="containers" placeholder="lab-openconnect" required></label>
+      <label>Container name <input name="container" list="containers" placeholder="empty = VPN-&lt;name&gt;"></label>
       <datalist id="containers"></datalist>
       <label>Username <input name="user" autocomplete="off"></label>
       <label>Password <input name="password" type="password" autocomplete="new-password"></label>
-      <label class="check"><input type="checkbox" name="clearPassword"> forget stored password</label>
-      <label>Auth group <input name="authgroup" placeholder="optional"></label>
-      <label>Pinned cert <input name="servercert" placeholder="pin-sha256:… (filled when you trust a cert)"></label>
-      <label>TOTP secret <input name="totpSecret" type="password" autocomplete="off" placeholder="base32 or otpauth://… — optional, auto-answers OTP"></label>
-      <label class="check"><input type="checkbox" name="clearTotp"> forget stored TOTP secret</label>
-      <label>Extra args <input name="extraArgs" placeholder="--useragent=AnyConnect --no-dtls"></label>
-      <label class="check"><input type="checkbox" name="autoStart"> start when mulvcm starts</label>
-      <label class="check"><input type="checkbox" name="autoRestart"> restart when openconnect exits</label>
-      <label class="check"><input type="checkbox" name="autoTrustCert"> auto-pin unknown certs (no confirmation)</label>
+      <label id="row-ovpnconfig">OpenVPN config
+        <textarea name="ovpnConfig" rows="6" spellcheck="false" autocomplete="off"
+          placeholder="paste the .ovpn here, or its base64 — saved to connector/&lt;name&gt;/openvpn/client.ovpn"></textarea>
+      </label>
+      <p id="profile-ovpnnote" class="status" hidden></p>
+      <label class="check"><input type="checkbox" name="hasOtp" checked> has OTP — a one-time code is asked at login, so the container waits for a human</label>
+      <label class="check sub" id="row-manualotp"><input type="checkbox" name="manualOtp" checked> manual OTP — the code goes next to the password (<code>pw123456</code>), one attempt, no retry</label>
       <menu>
         <button value="cancel" formnovalidate>Cancel</button>
         <button value="save" class="primary">Save</button>
@@ -142,6 +149,8 @@
     </form>
   </dialog>
 
+  <!-- Monaco, served from this container; missing vs/ just leaves the textarea in place -->
+  <script src="/vs/loader.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

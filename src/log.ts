@@ -5,7 +5,7 @@ export class OutputLog extends EventEmitter {
   private chunks: string[] = [];
   private size = 0;
 
-  constructor(private readonly max = 256 * 1024) {
+  constructor(private readonly max = 1024 * 1024) {
     super();
     this.setMaxListeners(0);
   }
@@ -22,6 +22,16 @@ export class OutputLog extends EventEmitter {
 
   text(): string {
     return this.chunks.join("");
+  }
+
+  /** Last non-empty line — the best guess at why a process just died. */
+  lastLine(): string {
+    const lines = this.text().split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const l = lines[i].trim();
+      if (l && !l.startsWith("[mulvcm] $ ")) return l.slice(0, 300);
+    }
+    return "";
   }
 
   endsWithNewline(): boolean {

@@ -5,12 +5,13 @@ import http from "node:http";
 import path from "node:path";
 import { COMPOSE_CMD, DATA_DIR, DOCKER_BIN, HOST, PORT, STATIC_DIR, TOKEN_SETTING, WORKSPACE } from "./config.js";
 import * as files from "./files.js";
+import { engineStatus } from "./engine.js";
 import { readJson, Router, sendJson, sse, type Ctx } from "./http.js";
 import { JobManager } from "./jobs.js";
 import { composeDockerHost, prepareCompose } from "./podman.js";
 import * as sidecars from "./sidecars.js";
 import { effective, syncConnectors } from "./connectors.js";
-import { readEnvSync } from "./files.js";
+import { createConnector, hasOvpnConfig, regenerateCompose, removeConnector, updateConnector, type ConnectorInput } from "./scaffold.js";
 import { ProfileStore, publicProfile, type ProfileInput } from "./store.js";
 import { HttpError, splitArgs } from "./util.js";
 import { VpnManager } from "./vpn.js";
@@ -49,7 +50,16 @@ const jobs = new JobManager();
 function profileView(id: string) {
   const p = store.get(id);
   if (!p) throw new HttpError(404, "profile not found");
-  return { ...publicProfile(effective(p)), session: vpn.info(id) };
+  const eff = effective(p);
+  // the dialog needs to know whether a .ovpn is already in place, not what is in it
+  const slug = eff.envFile ? eff.envFile.slice(eff.envFile.lastIndexOf("/") + 1, -4) : "";
+  const ovpnConfig = eff.type === "openvpn" && !!slug && hasOvpnConfig(slug);
+  return { ...publicProfile(eff), ovpnConfig, session: vpn.info(id) };
+}
+
+/** creds/<name>.env — the file a connection is generated from. */
+function isCreds(p: unknown): boolean {
+  return typeof p === "string" && /^\/?creds\/[^/]+\.env$/.test(p);
 }
 
 function argList(v: unknown): string[] {
@@ -94,21 +104,48 @@ r.on("GET", "/api/profiles", () => {
 });
 r.on("POST", "/api/profiles", async ({ req }) => profileView(store.create(await readJson<ProfileInput>(req)).id));
 r.on("PUT", "/api/profiles/:id", async ({ req, params }) => {
-  store.update(params.id, await readJson<ProfileInput>(req));
+  const body = await readJson<ProfileInput>(req);
+  // an OTP connection never auto-restarts: openconnect would just hit another code prompt
+  if (typeof body.hasOtp === "boolean") body.autoRestart = body.hasOtp === false;
+  const before = store.get(params.id);
+  if (!before) throw new HttpError(404, "profile not found");
+  // a connection edited in the VPNs tab owns its files: push the new values into its
+  // .env and regenerate the Dockerfile, start.sh and the compose service from it.
+  // The files go first, so a rejected edit (a rename) changes nothing at all.
+  if (before.envFile) await updateConnector(before, body as ConnectorInput);
+  store.update(params.id, body);
   return profileView(params.id);
 });
 r.on("DELETE", "/api/profiles/:id", async ({ params }) => {
   const p = store.get(params.id);
-  if (p?.envFile && "OC_SERVER" in readEnvSync(p.envFile)) {
-    throw new HttpError(409, `linked to ${p.envFile}: delete the connector folder (or its OC_SERVER line) instead, or it comes right back`);
-  }
+  if (!p) throw new HttpError(404, "profile not found");
   await vpn.remove(params.id);
   store.remove(params.id);
-  return { ok: true };
+  // the connection owns its generated files, so deleting it deletes them as well —
+  // otherwise syncConnectors would list it again on the next refresh
+  const removed = p.envFile ? await removeConnector(p) : [await regenerateCompose()];
+  return { ok: true, removed };
 });
+
+// connectors: scaffold Dockerfile + start.sh + .env + compose service, then link a profile
+r.on("POST", "/api/connectors", async ({ req }) => {
+  const body = await readJson<ConnectorInput>(req);
+  const made = await createConnector(store, body);
+  return { ...made, profile: profileView(made.profileId) };
+});
+
+// container engine: everything below needs the host socket bind-mounted in
+r.on("GET", "/api/engine", ({ url }) => engineStatus(url.searchParams.get("force") === "1"));
+
+/** Refuse a docker-driven action up front instead of failing inside the container. */
+async function needEngine(): Promise<void> {
+  const e = await engineStatus();
+  if (!e.ok) throw new HttpError(503, `no container engine: ${e.error || `${e.bin} is not reachable`}`);
+}
 
 // vpn sessions
 r.on("POST", "/api/vpn/:id/start", async ({ params }) => {
+  await needEngine();
   await vpn.session(params.id).start();
   return profileView(params.id);
 });
@@ -117,15 +154,18 @@ r.on("POST", "/api/vpn/:id/stop", async ({ params }) => {
   return profileView(params.id);
 });
 r.on("POST", "/api/vpn/:id/restart", async ({ params }) => {
+  await needEngine();
   await vpn.session(params.id).restart();
   return profileView(params.id);
 });
 r.on("POST", "/api/vpn/:id/input", async ({ req, params }) => {
+  await needEngine(); // a code is answered with `docker exec … set-otp.sh`
   const { text } = await readJson<{ text?: string }>(req);
   vpn.session(params.id).send(String(text ?? ""));
   return profileView(params.id);
 });
 r.on("POST", "/api/vpn/:id/cert", async ({ req, params }) => {
+  await needEngine(); // trusting a cert restarts the login in the container
   const { mode } = await readJson<{ mode?: string }>(req);
   if (mode !== "pin" && mode !== "once" && mode !== "reject") throw new HttpError(400, "mode = pin | once | reject");
   await vpn.session(params.id).trustCert(mode);
@@ -143,16 +183,22 @@ r.on("GET", "/api/vpn/:id/log", (ctx) => {
   s.log.on("data", onData);
 });
 
-// global event stream (session state changes, job changes)
+// global event stream (session state changes, job changes, engine coming and going)
+type Send = (event: string, data: unknown) => void;
+const engineClients = new Set<Send>();
+
 r.on("GET", "/api/events", (ctx) => {
   const onVpn = (info: unknown) => send("session", info);
   const onJob = (info: unknown) => send("job", info);
-  const send = sse(ctx, () => {
+  const send: Send = sse(ctx, () => {
     vpn.off("change", onVpn);
     jobs.off("change", onJob);
+    engineClients.delete(send);
   });
   vpn.on("change", onVpn);
   jobs.on("change", onJob);
+  engineClients.add(send);
+  void engineStatus().then((s) => send("engine", s));
 });
 
 // workspace files
@@ -161,10 +207,13 @@ r.on("GET", "/api/file", async ({ url }) => ({ path: url.searchParams.get("path"
 r.on("PUT", "/api/file", async ({ req }) => {
   const { path: p, content } = await readJson<{ path?: string; content?: string }>(req);
   await files.writeText(String(p ?? ""), String(content ?? ""));
+  if (isCreds(p)) await regenerateCompose(); // a hand-edited .env still owns its service
   return { ok: true };
 });
 r.on("DELETE", "/api/file", async ({ url }) => {
-  await files.remove(url.searchParams.get("path") ?? "");
+  const p = url.searchParams.get("path") ?? "";
+  await files.remove(p);
+  if (isCreds(p)) await regenerateCompose(); // the connection is gone, so is its service
   return { ok: true };
 });
 r.on("POST", "/api/file/rename", async ({ req }) => {
@@ -240,6 +289,11 @@ const MIME: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".ttf": "font/ttf",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
 };
 
 function serveStatic(ctx: Ctx): void {
@@ -282,6 +336,16 @@ server.listen(PORT, HOST, () => {
   console.log(`mulvcm: open http://localhost:${PORT}/?t=${TOKEN}`);
   vpn.autoStart();
   void composeDockerHost();
+  // the socket can appear or vanish while we run (engine restart, mount added)
+  let last = "";
+  setInterval(() => {
+    void engineStatus(true).then((s) => {
+      const key = `${s.ok}|${s.error}`;
+      if (key === last) return;
+      last = key;
+      for (const send of engineClients) send("engine", s);
+    });
+  }, 10_000).unref();
 });
 
 let shuttingDown = false;

@@ -9,11 +9,16 @@
   --ok: #3fb97a;
   --warn: #e3a33b;
   --bad: #e5534b;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* what VS Code falls back through on each platform, newest first */
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, "JetBrains Mono", "Fira Code",
+    "Droid Sans Mono", "Liberation Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular,
+    Menlo, monospace;
   color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
+/* every display rule below would otherwise beat the browser's own [hidden] */
+[hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
 body {
   background: var(--bg);
@@ -84,7 +89,7 @@ aside {
 .list li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list li small { color: var(--muted); }
 .tree li { padding: 3px 8px; font-family: var(--mono); font-size: 12.5px; }
-.tree li.dir { color: var(--muted); }
+.tree li.dir { color: var(--muted); user-select: none; }
 
 .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 12px; gap: 10px; min-height: 0; }
 .empty { color: var(--muted); }
@@ -115,11 +120,13 @@ aside {
 .term.bad { border-color: var(--bad); }
 .tree li.group { color: var(--text); font-family: inherit; font-weight: 600; cursor: default; margin-top: 6px; }
 .tree li.group small { font-weight: 400; }
+#file-editor { flex: 1; min-height: 120px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 textarea#file-content, textarea.editor {
   flex: 1;
   resize: none;
   padding: 10px;
-  font: 13px/1.45 var(--mono);
+  font: 13px/1.5 var(--mono);
+  font-variant-ligatures: none;
   background: #0a0c0f;
   tab-size: 2;
 }
@@ -165,11 +172,25 @@ dialog input { width: 100%; }
 .grid label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .grid label.check { display: flex; gap: 8px; color: var(--text); padding-left: 118px; }
 .grid label.check input { width: auto; }
+/* manual OTP sits under "has OTP" and greys out with it */
+.grid label.check.sub { padding-left: 142px; font-size: 12px; color: var(--muted); }
+.grid label.check.sub.off { opacity: 0.45; }
+.grid label textarea {
+  width: 100%;
+  min-height: 92px;
+  font: 12px/1.5 var(--mono);
+  resize: vertical;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px;
+}
 
 @media (max-width: 760px) {
   .tab.active { flex-direction: column; }
   aside { width: auto; max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--line); }
   .grid label { grid-template-columns: 1fr; }
-  .grid label.check { padding-left: 0; }
+  .grid label.check, .grid label.check.sub { padding-left: 0; }
   header { flex-wrap: wrap; }
 }

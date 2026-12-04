@@ -5,13 +5,16 @@
 #   docker logs mulvcm          # prints http://localhost:8080/?t=<token>
 #
 # First start creates ./services/ next to this file:
-#   services/docker-compose.yml     all connectors + nginx sidecars (MulVCM → Compose)
-#   services/connectors/<name>/     Dockerfile + .env (+ nginx/) per connector
+#   services/connector/<name>/      Dockerfile + start.sh per connection
+#   services/creds/<name>.env       its credentials
 # and ./data/ (login token, saved connections).
 #
-# Podman: create the dirs first (`mkdir services data`) and set
+# Podman does not create missing bind-mount sources, so ./services and ./data must
+# exist before `up` (they are tracked empty in this repo; elsewhere: mkdir services data).
+# Point DOCKER_SOCK at podman's socket if /var/run/docker.sock is not it:
 #   DOCKER_SOCK=/run/user/$(id -u)/podman/podman.sock   (rootless)
 #   DOCKER_SOCK=/run/podman/podman.sock                 (rootful)
+# Same file works on a Docker server with no changes.
 name: mulvcm
 
 services:

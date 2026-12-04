@@ -4,9 +4,14 @@ import path from "node:path";
 import { DATA_DIR } from "./config.js";
 import { HttpError } from "./util.js";
 
+/** openconnect (Cisco/GlobalProtect/…) or an OpenVPN client with a .ovpn config. */
+export type VpnType = "openconnect" | "openvpn";
+
 export interface Profile {
   id: string;
   name: string;
+  /** Which client the connector runs: openconnect or openvpn. */
+  type: VpnType;
   /** Container to `exec` openconnect in (required). */
   container: string;
   server: string;
@@ -16,9 +21,17 @@ export interface Profile {
   authgroup: string;
   /** e.g. pin-sha256:xxxx — filled automatically when you trust a cert. */
   servercert: string;
-  /** base32 secret or otpauth:// URI; when set, OTP prompts are answered automatically. */
-  totpSecret: string;
   extraArgs: string;
+  /** This VPN asks for a one-time code, so it can never log in unattended. */
+  hasOtp: boolean;
+  /**
+   * openvpn only: the code is typed next to the password (`pw123456`) in one attempt,
+   * which is how an OpenVPN server with a token asks for it. Off = the code goes on
+   * its own line, for a server that asks a separate challenge.
+   */
+  manualOtp: boolean;
+  /** Pass -v to openconnect: full protocol/HTTP debug in the session log. */
+  verbose: boolean;
   autoStart: boolean;
   autoRestart: boolean;
   /** Pin unknown certs without asking (convenient, but trusts whatever cert you get). */
@@ -30,15 +43,15 @@ export interface Profile {
   envFile: string;
 }
 
-export type PublicProfile = Profile & { hasPassword: boolean; hasTotp: boolean };
+export type PublicProfile = Profile & { hasPassword: boolean };
 
 export interface ProfileInput extends Partial<Omit<Profile, "id">> {
   clearPassword?: boolean;
-  clearTotp?: boolean;
 }
 
 const DEFAULTS: Omit<Profile, "id"> = {
   name: "",
+  type: "openconnect",
   container: "",
   server: "",
   protocol: "anyconnect",
@@ -46,8 +59,10 @@ const DEFAULTS: Omit<Profile, "id"> = {
   password: "",
   authgroup: "",
   servercert: "",
-  totpSecret: "",
   extraArgs: "",
+  hasOtp: true,
+  manualOtp: true,
+  verbose: false,
   autoStart: false,
   autoRestart: true,
   autoTrustCert: false,
@@ -55,10 +70,12 @@ const DEFAULTS: Omit<Profile, "id"> = {
 };
 
 const STRING_KEYS = ["name", "container", "server", "protocol", "user", "authgroup", "servercert", "extraArgs", "envFile"] as const;
-const BOOL_KEYS = ["autoStart", "autoRestart", "autoTrustCert"] as const;
+/** Free-text fields with a fixed set of values. */
+const ENUM_KEYS = { type: ["openconnect", "openvpn"] } as const;
+const BOOL_KEYS = ["hasOtp", "manualOtp", "verbose", "autoStart", "autoRestart", "autoTrustCert"] as const;
 
 export function publicProfile(p: Profile): PublicProfile {
-  return { ...p, password: "", totpSecret: "", hasPassword: !!p.password, hasTotp: !!p.totpSecret };
+  return { ...p, password: "", hasPassword: !!p.password };
 }
 
 export class ProfileStore {
@@ -112,13 +129,15 @@ export class ProfileStore {
     for (const k of STRING_KEYS) {
       if (typeof input[k] === "string") p[k] = input[k]!.trim();
     }
+    for (const [k, allowed] of Object.entries(ENUM_KEYS) as [keyof typeof ENUM_KEYS, readonly string[]][]) {
+      const v = input[k];
+      if (typeof v === "string" && allowed.includes(v)) p[k] = v as Profile[typeof k];
+    }
     for (const k of BOOL_KEYS) {
       if (typeof input[k] === "boolean") p[k] = input[k]!;
     }
     // secrets: empty string = keep current, explicit clear flag = wipe
     if (input.clearPassword) p.password = "";
     else if (typeof input.password === "string" && input.password !== "") p.password = input.password;
-    if (input.clearTotp) p.totpSecret = "";
-    else if (typeof input.totpSecret === "string" && input.totpSecret.trim() !== "") p.totpSecret = input.totpSecret.trim();
   }
 }

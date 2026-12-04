@@ -2,32 +2,12 @@
 set -eu
 
 WS="${WORKSPACE:-/services}"
-mkdir -p "$DATA_DIR" "$WS"
+# connector/<name>/ holds a Dockerfile + start.sh, creds/<name>.env its credentials
+mkdir -p "$DATA_DIR" "$WS/connector" "$WS/creds"
 
 if ! docker version >/dev/null 2>&1; then
   echo "mulvcm: WARNING: '${DOCKER_BIN:-docker}' cannot reach the engine socket (/var/run/docker.sock)." >&2
   echo "mulvcm: compose/exec features will fail until the socket is mounted." >&2
-fi
-
-# ---------------------------------------------------------------- seed /services
-# First start only: copy the default services tree (docker-compose.yml + connectors/).
-# Never overwrites; seeded files get the owner of the mounted dir, so they stay
-# editable from the host.
-if [ ! -e "$WS/docker-compose.yml" ]; then
-  echo "mulvcm: seeding $WS"
-  owner="$(stat -c '%u:%g' "$WS")"
-  for item in /app/seed/services/*; do
-    name="$(basename "$item")"
-    if [ -e "$WS/$name" ]; then
-      echo "mulvcm:   keep existing $name"
-      continue
-    fi
-    cp -r "$item" "$WS/$name"
-    chown -R "$owner" "$WS/$name"
-    # credentials: owner-only
-    find "$WS/$name" -name .env -exec chmod 600 {} +
-    echo "mulvcm:   + $name"
-  done
 fi
 
 # ------------------------------------------------------ host path of /services

@@ -2,10 +2,15 @@
 
 One web page (port 8080) for running many VPN connections side by side and using them:
 
-- **connectors**: one folder per VPN/tunnel with its `Dockerfile` + `.env`, all wired up in
-  one `services/docker-compose.yml`. Ready images such as
-  [OpnSOCKS](https://github.com/onixldlc/OpnSOCKS) (openvpn + microsocks) and
-  [sshSOCKS](https://github.com/onixldlc/sshSOCKS) (ssh + microsocks) are used as they are.
+- **connectors**: one folder per VPN under `connector/<name>/` (Debian `Dockerfile` +
+  the login scripts) with its credentials in `creds/<name>.env`, and a `docker-compose.yml`
+  generated from them. Each container runs
+  [microsocks](https://github.com/rofl0r/microsocks) as PID 1 with the VPN client beside it, so
+  the SOCKS5 port stays up across reconnects. Two kinds of connection:
+  **openconnect** (Cisco AnyConnect, GlobalProtect, Juniper, …) and **openvpn**, which
+  takes a `.ovpn` file — the shape of
+  [OpnSOCKS](https://github.com/onixldlc/OpnSOCKS), with nginx added and the same
+  scripts and exit codes as the openconnect one.
 - **nginx sidecars**: a reverse proxy *inside* each VPN's network, so nginx reaches Kibana &
   co. directly (nginx can't proxy through SOCKS). Config edited, `nginx -t`-checked and
   hot-reloaded from the **Proxies** tab.
@@ -13,14 +18,21 @@ One web page (port 8080) for running many VPN connections side by side and using
   with live answers to what it asks:
   - unknown / self-signed cert → **Trust & pin, restart** (saves `--servercert pin-sha256:…`
     and restarts openconnect with it); pinned cert changed → re-pin in one click
-  - password / username / group → from the connector `.env`, or asked in the UI
-  - OTP / token / `Response:` / second `Password:` → asked in the UI (browser notification),
-    or generated from a stored TOTP secret
+  - password / username / group → from `creds/<name>.env`, or asked in the UI
+  - OTP / token / `Response:` / second `Password:` → asked in the UI (browser notification);
+    codes arrive by mail, so a human types them
   - anything else → raw stdin line
-- **files + compose**: edit anything under `services/`, run `docker compose …` /
-  `docker build …` with live output, base64 a file into a `.env` line in one click.
+- **generated files**: **VPNs → + New** (or editing a connection) writes
+  `connector/<name>/{Dockerfile, start.sh}`, `creds/<name>.env` and the connection's service
+  in `docker-compose.yml`, on a free host port. Untick **has OTP** and the container dials
+  the VPN by itself when it starts (`OC_HAS_OTP=0` + a password).
+- **files**: a collapsible workspace tree and the real VS Code editor
+  ([Monaco](https://github.com/microsoft/monaco-editor), bundled into the image, no CDN)
+  with syntax highlighting for Dockerfile / YAML / shell / .env, find & replace,
+  multi-cursor and ctrl+S to save.
 
-TypeScript, Node 22, no runtime dependencies (stdlib `http` + server-sent events).
+TypeScript, Node 22, no runtime dependencies (stdlib `http` + server-sent events); Monaco
+is a build-time dependency, served from the image as static files.
 
 ## Deploy
 
@@ -38,18 +50,18 @@ First start creates, next to that file:
 ```
 docker-compose.yml               ← runs MulVCM (the file you downloaded)
 data/                            ← login token, saved connections
-services/                        ← filled on first start, never overwritten afterwards
-  docker-compose.yml             ← every connector + sidecar (MulVCM → Compose)
-  connectors/
-    corp-openvpn/     Dockerfile (FROM opnsocks)          .env  CONFIG_BASE64, MICROSOCKS_*   nginx/
-    lab-openconnect/  Dockerfile (microsocks+openconnect) .env  OC_SERVER, OC_USER, …          nginx/
-    jump-ssh/         Dockerfile (FROM sshsocks)          .env  CONFIG_HOSTS, CONFIG_BASE64 (key)
+services/                        ← everything MulVCM writes for you
+  connector/<name>/              ← Dockerfile + login scripts per connection
+  connector/<name>/nginx/        ← your nginx config    (never regenerated)
+  connector/<name>/openvpn/      ← your .ovpn, type openvpn (never regenerated)
+  creds/<name>.env               ← its credentials (mode 600)
 ```
 
-Seeded files take the owner of the `services/` folder, and files MulVCM writes later do
-too, so you can also edit everything from the host.
+Files MulVCM writes take the owner of the `services/` folder, so you can edit them from
+the host too.
 
-Podman: `mkdir services data` first (podman doesn't create bind-mount dirs) and set
+Podman: `./services` and `./data` must exist before `up` — podman does not create
+bind-mount sources (this repo tracks them empty under `docker/`). Then set
 `DOCKER_SOCK=/run/user/$(id -u)/podman/podman.sock` (rootless) or `/run/podman/podman.sock`.
 SELinux hosts may need `:z` on the mounts.
 
@@ -59,68 +71,195 @@ SELinux hosts may need `:z` on the mounts.
 
 ## Using it
 
-1. **Files** → fill the `.env` of the connectors you use:
-   - `corp-openvpn`: **+ New** `connectors/corp-openvpn/client.ovpn`, paste, Save,
-     **→ .env base64** (writes `CONFIG_BASE64` into that connector's `.env`).
-     The config must carry its own credentials: OpnSOCKS can't answer prompts.
-   - `jump-ssh`: `CONFIG_HOSTS`, `CONFIG_USERNAME`, and the key via **→ .env base64**.
-   - `lab-openconnect`: `OC_SERVER` (+ `OC_USER`, `OC_PASSWORD`, `OC_TOTP_SECRET` if wanted).
-2. **Compose** → `up -d --build` (or `up -d --build corp-openvpn` for just one).
-3. **VPNs** → `lab-openconnect` is already listed → **Start**, answer cert / OTP cards.
-4. **Proxies** → `corp-openvpn-nginx` / `lab-openconnect-nginx` → set upstreams → **Save & reload**.
-5. Other stacks: join network `mulvcm-edge` (`external: true`) and
-   `proxy_pass http://corp-openvpn:80;`. SOCKS5 for the browser: `:11080`, `:12080`, `:13080`.
+Only **VPNs** and **Files** are live right now; Proxies and Compose are parked while the
+connector flow is being rebuilt.
 
-Change a `.env`? Run `compose up -d <connector>` so the container is recreated with it.
-(openconnect `OC_*` values are read by MulVCM at each start; no recreate needed.)
+1. **VPNs → + New**: Name, **VPN type** (openconnect or openvpn), Server, Protocol
+   (openconnect only), the **OpenVPN config** (openvpn only — the `.ovpn` or base64 of
+   it), Container name (empty = `VPN-<name>`), Username, Password, **has OTP** — leave it
+   ticked when the server asks for a one-time code, untick it for a VPN that can log in
+   with just the password — and, for openvpn, **manual OTP**.
+   The name is shown the way you type it (`Corp-VPN`), while `<name>` below is its
+   lowercase form (`corp-vpn`): a docker image reference cannot hold a capital, so the
+   folder, the `.env`, the compose service and the image all use it. Two names that
+   differ only in case are therefore the same connection and the second one is refused.
+   The typed name lives in `OC_NAME`, so it survives a restart; renaming a connection
+   is not supported — the files are named after it — but changing its case is.
+2. Saving writes the connection's files — nothing is built or started:
 
-## How it fits together
+   ```
+   connector/<name>/Dockerfile   Debian + openconnect + microsocks
+   connector/<name>/start.sh     PID 1 of that container
+   creds/<name>.env              credentials, mode 600
+   docker-compose.yml            regenerated: one service per connection
+   ```
+
+3. **Files** → edit `creds/<name>.env` as things come up: `OC_AUTHGROUP`, a pinned
+   `OC_SERVERCERT`, `OC_EXTRA_ARGS`, `OC_VERBOSE=1` for `-v` debug, `OC_HAS_OTP=0`
+   when the VPN needs no one-time code and should dial out by itself at container start.
+4. From the workspace: `docker compose up -d --build <name>`. Then **Start** in the VPNs
+   tab: MulVCM execs openconnect inside the container and shows the certificate / OTP
+   prompts.
+
+## Workspace layout
 
 ```
-browser ──http/SSE──► mulvcm (:8080) ── docker CLI via mounted socket (docker or podman)
-                         ├─ compose up/down/build on services/docker-compose.yml
-                         ├─ docker exec -i lab-openconnect openconnect …   (stdin/stdout attached)
-                         └─ docker exec *-nginx nginx -t / -s reload       (Proxies tab)
-
-other stacks ──(network mulvcm-edge)──┬─► corp-openvpn:80 ──┐ one netns:
-                                      │     openvpn + microsocks :1080 (OpnSOCKS)
-                                      │     corp-openvpn-nginx  (network_mode: service:corp-openvpn)
-                                      │       └─ proxy_pass http://10.20.0.15:5601 → corp tunnel
-                                      ├─► lab-openconnect:80 ─┐ one netns:
-                                      │     microsocks :1080, openconnect (exec'd by MulVCM)
-                                      │     lab-openconnect-nginx
-                                      └─► jump-ssh :1080      SOCKS only (ssh -D)
+connector/<name>/        Docker/Dockerfile + bin/*.sh — regenerated on every save
+connector/<name>/nginx/  your own nginx config: never generated, mounted into the container
+creds/<name>.env    its credentials — the source of truth MulVCM reads and writes
+docker-compose.yml  generated from every creds/*.env, one service each
 ```
 
-- **Sidecars instead of SOCKS for nginx**: nginx can't `proxy_pass` through SOCKS5, and an
-  HTTP forward proxy doesn't help for HTTPS upstreams. A sidecar shares the VPN container's
-  network namespace, so its upstreams go straight into the tunnel (HTTP, websockets, TLS).
-- **openconnect is exec'd, not the entrypoint**: its connector runs microsocks as the main
-  process; MulVCM starts openconnect inside it and keeps stdin/stdout, so prompts can be
-  answered any time and openconnect can restart (new pin, new OTP) **without restarting the
-  container**, so the sidecar keeps its netns.
-- **Host paths**: MulVCM runs `docker compose` inside its container, but the engine
-  resolves `build: ./connectors/x` and bind mounts on the host. On start MulVCM looks up the
-  host path of its `/services` mount (`docker inspect` of itself), symlinks that same path to
-  `/services` inside the container and runs compose from there, so relative paths mean the
-  same thing on both sides. Override with `HOST_WORKSPACE` if the lookup fails.
+MulVCM owns all of these: creating or editing a connection rewrites its `Dockerfile`,
+`start.sh` and `docker-compose.yml`, so hand edits to those three are replaced on the next
+save. The `.env` is only touched key by key, and editing or deleting a `creds/*.env` from
+the **Files** tab regenerates the compose file too.
 
-## Connectors
+Any `creds/*.env` with an `OC_SERVER` line is a connection: MulVCM lists it under that
+file's name and execs openconnect into `OC_CONTAINER` (default `VPN-<name>`). Drop a
+`.env` in there by hand and it shows up. **Delete** in the VPNs tab stops openconnect and
+removes the whole connection: `creds/<name>.env`, `connector/<name>/` and its compose
+service. The container itself is left running — `docker rm -f <container>` if you want it
+gone too.
 
-Convention: **folder name = `container_name`**.
+`OC_SERVER`, `OC_PROTOCOL`, `OC_CONTAINER`, `OC_USER`, `OC_PASSWORD`, `OC_HAS_OTP`,
+`OC_AUTHGROUP`, `OC_SERVERCERT`, `OC_SOCKS_PORT`, `OC_EXTRA_ARGS`, `OC_VERBOSE` are re-read
+at every start, so changing
+one needs no restart of MulVCM. **Trust & pin** writes `OC_SERVERCERT` back.
 
-An openconnect connector is any folder whose `.env` has an `OC_SERVER` line. MulVCM lists
-it in **VPNs** automatically (name = folder), execs into the container of the same name,
-and reads `OC_SERVER`, `OC_PROTOCOL`, `OC_USER`, `OC_PASSWORD`, `OC_AUTHGROUP`,
-`OC_SERVERCERT`, `OC_TOTP_SECRET`, `OC_EXTRA_ARGS` at every start. Non-empty values there win
-over the connection form. **Trust & pin** writes `OC_SERVERCERT` back into that `.env`.
-Remove the folder (or its `OC_SERVER` line) to remove the connection.
+`entrypoint.sh` is PID 1: it pins the certificate if that has not happened yet, runs
+`/run.sh` when the connection has no OTP step, then execs microsocks — so a non-OTP VPN
+connects on a plain `compose up`, and everything else idles until a code arrives.
 
-Connections can also be made by hand in the VPNs tab (stored in `data/profiles.json`);
-*Container* is the connector container openconnect is exec'd into.
+### One-time codes without an interactive shell
 
-Adding a connector: new folder in `connectors/` with a `Dockerfile` + `.env`, a service in
-`services/docker-compose.yml` (plus an `*-nginx` sidecar if you want HTTP into it), `up -d`.
+Logging in is split in two, which is what lets a code be handed in from outside:
+
+1. `openconnect --authenticate` runs the whole login form — password on the first line of
+   stdin, the code on the second — and prints a session cookie.
+2. `openconnect --cookie-on-stdin` brings the tunnel up from that cookie.
+
+The cookie is kept in `/var/lib/vpn/auth.sh` inside the container, so a tunnel that drops
+comes back **without a new code** for as long as the server honours it; `start.sh` tries
+that first on every container start.
+
+With no code available the container does not poll and does not retry — microsocks simply
+keeps it alive and idle, waiting for a code.
+
+Login is three standalone scripts, one per step, each runnable on its own:
+
+| script | does | exits |
+|---|---|---|
+| `start.sh` | pin the server certificate -> `/var/lib/vpn/servercert` | `0` pinned, `1` no fingerprint |
+| `run.sh [code]` | reuse the dumped cookie, else log in (with the code when given), dump the cookie -> `/var/lib/vpn/cookie`, open the tunnel | `0` up, `10` needs a code, `11` certificate changed, `1` failed |
+| `set-otp.sh <code>` | stop the tunnel, then `run.sh <code>` | as `run.sh` |
+| `entrypoint.sh` | PID 1: pin, connect when no code is needed, start nginx, exec microsocks | — |
+
+They live in `connector/<name>/bin/`, are installed into `/usr/local/bin`, and are about
+100 lines in total, so `docker exec <container> run.sh` is enough and each one reads end
+to end.
+
+### OpenVPN connections
+
+Pick **openvpn** as the VPN type and the connector is built around `openvpn` instead,
+with the same script names, the same exit codes and the same nginx and microsocks
+around it, so MulVCM drives both identically:
+
+| script | does | exits |
+|---|---|---|
+| `start.sh` | copy the first `.ovpn` from `/etc/openvpn/mulvcm` (or `OVPN_CONFIG`) to `/var/lib/vpn/client.ovpn`, make sure `/dev/net/tun` is there | `0` ready, `1` no config |
+| `run.sh [code]` | write `/var/lib/vpn/auth` (user, then password with the code appended), run `openvpn`, wait for `Initialization Sequence Completed`, print the tun address | `0` up, `10` needs a code, `1` failed |
+| `set-otp.sh <code>` | stop the tunnel, then `run.sh <code>` | as `run.sh` |
+
+The config: paste it into the dialog's **OpenVPN config** box — the `.ovpn` itself or
+base64 of it (OpnSOCKS' `CONFIG_BASE64`), whichever you were handed. It is saved to
+`connector/<name>/openvpn/client.ovpn`, mode 600, and that folder and `nginx/` are the
+two a save never touches, so the config survives every regeneration and is mounted into
+the container instead of being baked into the image. An empty box on an edit keeps the
+config that is there; you can also drop a file in the folder or edit it in the Files tab.
+Text that is neither a config nor base64 of one is refused before anything is written.
+
+Two OTP switches:
+
+| | code is | retry |
+|---|---|---|
+| **has OTP** off | never asked; the tunnel comes up at container start | n/a |
+| **has OTP** + **manual OTP** | written next to the password (`pw123456`), which is what an OpenVPN server with a token wants | none: openvpn made its one attempt, Start runs the lot again |
+| **has OTP**, manual off | written on its own line, for a server that asks a separate challenge | a rejected code is asked again |
+
+`OVPN_OTP_MANUAL` in the `.env` is the same switch. One attempt is enough for the manual
+case because an OpenVPN connection has no cookie to reuse and no certificate to pin —
+there is nothing a retry could resume from.
+
+Also:
+
+- The server field is optional: openvpn uses the `remote` in the `.ovpn`. There is no
+  certificate pinning step either, since the config carries its own CA.
+- The auth file is deleted right after a login that used a code, and kept for a
+  connection with no OTP so a reconnect can re-read it.
+- `OC_USER`, `OC_PASSWORD`, `OC_HAS_OTP` and `OC_EXTRA_ARGS` work the same as for an
+  openconnect connection; `OC_EXTRA_ARGS` goes to `openvpn`.
+
+**Start** needs a container engine: MulVCM drives everything with `docker exec`, so the
+host socket has to be bind-mounted in (`${DOCKER_SOCK:-/var/run/docker.sock}` in
+`docker/docker-compose.yml`). MulVCM checks for it every 10 s and reports at
+`GET /api/engine` plus an `engine` event on `/api/events`; without it **Start** and
+**Restart** are greyed out, the header shows `no docker`, and the API answers `503`
+instead of failing deep inside the container.
+
+**Start** in the VPNs tab drives exactly that, so nobody needs a shell:
+
+1. `compose up -d --build <name>` first: the scripts run with `docker exec`, so the
+   container has to exist, and the rebuild makes a regenerated connector folder take
+   effect. Already up and unchanged is a no-op, and the build log streams into the
+   session log. A deleted `docker-compose.yml` is written again from `creds/*.env`.
+2. `start.sh` when nothing is pinned yet, then `run.sh`.
+3. On `10` the OTP card appears. What you type is answered with
+   `docker exec -i <container> /set-otp.sh` (the code goes in on stdin, never in a process
+   list or the log), and a rejected code just asks again.
+4. Connected sessions are watched every 15 s with `pgrep -x openconnect` in the container,
+   so a tunnel that dies is reported instead of showing a stale "connected".
+
+How many times openconnect runs:
+
+| | runs |
+|---|---|
+| first login | 3 — `/start.sh` reads the certificate, then one run each to authenticate and open the tunnel |
+| later logins | 2 — authenticate, open the tunnel |
+| cookie still valid | 1 — open the tunnel |
+
+### Server certificates
+
+The first login has no pin to check against, so `/start.sh` asks the server for its
+certificate (`openconnect --authenticate --non-inter`, which prints the `--servercert`
+line it wants), keeps the fingerprint and prints `SERVERCERT=pin-sha256:...`. MulVCM
+writes that into `creds/<name>.env`. Trust on first use — the fingerprint is in the
+session log, so it can be checked against what the VPN owner published.
+
+A pin that **stops** matching is never replaced on its own: the script exits `11`, the
+"cert changed" card shows the new fingerprint, and only **Trust & pin** writes it to the
+`.env` and retries.
+
+A code is never stored: it is passed to `set-otp.sh` as an argument (or on stdin) and
+used once. If the login fails because the certificate changed, the code is gone with it —
+**Trust & pin** then asks for a fresh one.
+
+By hand, the same thing:
+
+```sh
+docker exec <container> start.sh
+docker exec <container> run.sh
+docker exec <container> set-otp.sh 123456
+echo 123456 | docker exec -i <container> set-otp.sh
+```
+
+`set-otp.sh` writes the code to `~/.otp`, uses it once, wipes the file, then runs the same
+two steps `start.sh` would have. microsocks is never restarted.
+
+An **OTP connection never restarts by itself**: its compose service is generated with
+`restart: "no"` and its profile with auto-restart off, because a retry only ever meets
+another code prompt with nobody there to answer it. Connections with `OC_HAS_OTP=0` keep
+`restart: unless-stopped`.
 
 ## Proxies tab (nginx sidecars)
 
@@ -146,11 +285,11 @@ a prompt once output pauses for 250 ms and it ends in `:`, `?` or `>`.
 | `group` | `OC_AUTHGROUP` / form, else a card with the `[a\|b]` choices as buttons |
 | `username` / `login:` | `OC_USER` / form (once), else ask |
 | first `password` | `OC_PASSWORD` / form (once), else ask (masked) |
-| `otp`/`token`/`code`/`response`/`second`/`verif`/… or a 2nd `password` | TOTP (waits for a fresh 30 s window if the code was just used), else ask |
+| `otp`/`token`/`code`/`response`/`second`/`verif`/… or a 2nd `password` | ask (OTPs come by mail/SMS, nothing is generated) |
 | anything else ending in `:` | generic input card |
 
-Auto-restart (default on) restarts openconnect with backoff 2 s → 60 s when it exits on its
-own; if that needs an OTP it waits on the card. The tab title counts waiting connections;
+Auto-restart restarts openconnect with backoff 2 s → 60 s when it exits on its own. It is
+on for connections with no OTP and off for the rest. The tab title counts waiting connections;
 **Notify** turns on desktop notifications.
 
 ## Configuration (env of the mulvcm container)
@@ -168,10 +307,10 @@ own; if that needs an OTP it waits on the card. The tab title counts waiting con
 ## Notes / tested
 
 - Run end to end on rootless podman 4.9.3 (compat socket, Docker Compose v5) against lab
-  servers: openvpn (OpnSOCKS), sshd (sshSOCKS), ocserv with password + TOTP (openconnect 9.12).
-  Verified: deploy + seed + host-path trick, connector builds, self-signed cert → pin →
+  servers: openvpn (OpnSOCKS), sshd (sshSOCKS), ocserv with password + OTP (openconnect 9.12).
+  Verified: deploy + host-path trick, connector builds, self-signed cert → pin →
   `OC_SERVERCERT` written → restart, password auto, OTP typed from the UI card, wrong OTP →
-  401 → re-prompt, `OC_TOTP_SECRET` auto-fill, SOCKS through each tunnel, sidecar save /
+  401 → re-prompt, SOCKS through each tunnel, sidecar save /
   `nginx -t` revert / host port through the tunnel. Not tested: a real FortiGate/Cisco head-end.
 - **Podman engine** (detected from `docker version`), two workarounds kick in:
   - podman reports network *names* as `NetworkID`, so compose recreated every container on
@@ -198,10 +337,10 @@ own; if that needs an OTP it waits on the card. The tab title counts waiting con
 ## Repo layout
 
 ```
+scripts/ copy-static.mjs: index.html, style.css and Monaco's vs/ into dist/web
 src/     server: main.ts routes, vpn.ts openconnect sessions, connectors.ts .env linking,
-         sidecars.ts nginx discovery/test/reload, files.ts, jobs.ts, store.ts, totp.ts
+         scaffold.ts connector files, sidecars.ts (parked), files.ts, jobs.ts, store.ts
 web/     UI: index.html, style.css, app.ts
-docker/  Dockerfile, entrypoint.sh (seed + host-path alias), docker-compose.yml (deploy),
+docker/  Dockerfile, entrypoint.sh (host-path alias), docker-compose.yml (deploy),
          compose.dev.yml (local build)
-seed/    services/ tree copied into ./services on first start
 ```

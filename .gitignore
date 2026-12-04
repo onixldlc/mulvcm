@@ -2,5 +2,15 @@ node_modules/
 dist/
 /data/
 /services/
-/docker/data/
-/docker/services/
+# the deploy compose bind-mounts these; podman will not create them, so the empty
+# dirs are tracked and only their contents ignored
+/docker/data/*
+/docker/services/*
+!/docker/data/.gitkeep
+!/docker/services/.gitkeep
+# screenshots and notes kept while working; they can hold server names and codes
+/.reference/
+# docker save / load images
+*.tar
+# patches dumped for moving work between machines
+/*.patch

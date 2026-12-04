@@ -5,11 +5,12 @@
   "type": "module",
   "description": "One web UI for docker compose files, Dockerfiles and many VPN connections (Multi VPN Connection Manager)",
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json && node scripts/copy-static.mjs",
     "start": "node dist/server/main.js"
   },
   "devDependencies": {
     "@types/node": "^22.9.0",
+    "monaco-editor": "^0.58.0",
     "typescript": "^5.6.3"
   }
 }

@@ -1,10 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { DOCKER_BIN } from "./config.js";
+import fsSync from "node:fs";
+import path from "node:path";
+import { COMPOSE_CMD, DOCKER_BIN } from "./config.js";
 import { effective, savePin } from "./connectors.js";
+import { resolveSafe } from "./files.js";
 import { OutputLog } from "./log.js";
+import { composeDockerHost, prepareCompose } from "./podman.js";
+import { COMPOSE_FILE, regenerateCompose } from "./scaffold.js";
 import type { Profile, ProfileStore } from "./store.js";
-import { TOTP_STEP, totp, totpCounter } from "./totp.js";
 import { HttpError, quoteArg, splitArgs } from "./util.js";
 
 export type VpnState =
@@ -63,11 +67,26 @@ const RE = {
   otp: /otp|token|one[- ]?time|second|2fa|mfa|response|verif|passcode|code|challenge/i,
 };
 
+/** The steps Start runs in the container, in order. */
+type Phase = "up" | "cert" | "login" | "otp";
+
+/** The process the tunnel runs as inside the container. */
+function procOf(p: Profile): string {
+  return p.type === "openvpn" ? "openvpn" : "openconnect";
+}
+
+/** Compose service name of a generated connection: creds/<name>.env -> <name>. */
+function serviceOf(p: Profile): string {
+  const f = p.envFile.slice(p.envFile.lastIndexOf("/") + 1);
+  return f.endsWith(".env") ? f.slice(0, -4) : f;
+}
+
 function buildArgs(p: Profile): string[] {
   const args = ["--protocol", p.protocol || "anyconnect"];
   if (p.user) args.push("--user", p.user);
   if (p.authgroup) args.push("--authgroup", p.authgroup);
   if (p.servercert) args.push("--servercert", p.servercert);
+  if (p.verbose) args.push("-v");
   args.push(...splitArgs(p.extraArgs));
   args.push(p.server);
   return args;
@@ -91,20 +110,23 @@ export class Session extends EventEmitter {
 
   private child: ChildProcess | null = null;
   private container = "";
+  /** openconnect | openvpn — what to signal and watch inside the container */
+  private proc = "openconnect";
   private partial = "";
   private promptSeq = 0;
   private suggestedPin: string | null = null;
   private certReason: string | null = null;
   private mismatchPin: string | null = null;
   private answered = { user: false, password: false, group: false };
-  private lastTotpCounter = -1;
   private stopRequested = false;
   private restartAfterExit = false;
   private launching = false;
+  /** which container script is running: login.sh or set-otp.sh */
+  private scriptPhase: Phase | null = null;
+  private watchTimer: NodeJS.Timeout | null = null;
   private promptTimer: NodeJS.Timeout | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private killTimer: NodeJS.Timeout | null = null;
-  private totpTimer: NodeJS.Timeout | null = null;
 
   constructor(readonly id: string, private readonly store: ProfileStore) {
     super();
@@ -119,6 +141,11 @@ export class Session extends EventEmitter {
 
   get running(): boolean {
     return this.child !== null;
+  }
+
+  /** Generated connectors log in through their own scripts instead of a raw openconnect. */
+  private get scripted(): boolean {
+    return !!this.store.get(this.id)?.envFile;
   }
 
   info(): SessionInfo {
@@ -153,7 +180,8 @@ export class Session extends EventEmitter {
     try {
       this.clearRestartTimer();
       const p = this.profile();
-      if (!p.server) throw new HttpError(400, "profile has no server");
+      // an openvpn connection takes its remote from the .ovpn, so it needs no server
+      if (!p.server && p.type !== "openvpn") throw new HttpError(400, "profile has no server");
       if (!p.container) throw new HttpError(400, "profile has no container");
       this.stopRequested = false;
       this.restartAfterExit = false;
@@ -164,7 +192,20 @@ export class Session extends EventEmitter {
       this.lastError = null;
       this.partial = "";
       this.container = p.container;
+      this.proc = procOf(p);
       this.setState("starting");
+
+      // A generated connector logs in through its own scripts: login.sh brings the
+      // tunnel up from a stored cookie or a password, and asks for a one-time code by
+      // exiting 10. MulVCM then shows the OTP card and answers it with set-otp.sh, so
+      // the flow a human would run by hand is the flow the button runs.
+      if (p.envFile) {
+        // but the scripts run with `docker exec`, so the container has to exist first:
+        // compose up brings it up (and builds it the first time). The login step
+        // follows in onScriptExit.
+        await this.composeUp(serviceOf(p));
+        return;
+      }
 
       // A previous mulvcm run may have left an orphan openconnect in the container
       // (killing `docker exec` does not kill the process inside). One tunnel per netns.
@@ -192,8 +233,19 @@ export class Session extends EventEmitter {
 
   async stop(): Promise<void> {
     this.clearRestartTimer();
+    this.clearWatch();
     this.stopRequested = true;
     this.restartAfterExit = false;
+    if (this.scripted) {
+      this.setState("stopping");
+      this.child?.kill("SIGTERM"); // cancel a login that is still running
+      await this.signalRemote("INT"); // and stop the tunnel inside the container
+      this.prompt = null;
+      this.ip = this.since = null;
+      this.stopRequested = false;
+      this.setState("stopped");
+      return;
+    }
     if (!this.child) {
       this.prompt = null;
       if (this.state !== "stopped") this.setState("stopped");
@@ -205,6 +257,10 @@ export class Session extends EventEmitter {
 
   async restart(): Promise<void> {
     this.clearRestartTimer();
+    if (this.scripted) {
+      await this.stop();
+      return this.start();
+    }
     if (!this.child) return this.start();
     this.stopRequested = true;
     this.restartAfterExit = true;
@@ -229,19 +285,174 @@ export class Session extends EventEmitter {
   private signalRemote(sig: "INT" | "KILL"): Promise<void> {
     const c = this.container;
     return new Promise((resolve) => {
-      const k = spawn(DOCKER_BIN, ["exec", c, "pkill", `-${sig}`, "-x", "openconnect"], { stdio: "ignore" });
+      const k = spawn(DOCKER_BIN, ["exec", c, "pkill", `-${sig}`, "-x", this.proc], { stdio: "ignore" });
       k.on("error", () => resolve());
       k.on("close", () => resolve());
     });
   }
 
+  // ------------------------------------------------------- container scripts
+
+  /** Stream a step's output into the session log and continue in onScriptExit. */
+  private attach(child: ChildProcess, phase: Phase): void {
+    this.child = child;
+    this.scriptPhase = phase;
+    const onOut = (d: string) => {
+      this.log.push(d);
+      // compose output is build logs, not openconnect: reading prompts out of it
+      // would invent a password question out of whatever an image prints
+      if (phase === "up") return;
+      for (const l of d.split("\n")) {
+        const line = l.replace(/\r$/, "");
+        let m: RegExpExecArray | null;
+        if ((m = /^SERVERCERT=(\S+)/.exec(line))) {
+          // first contact: the script read the fingerprint, keep it in the .env
+          this.suggestedPin = m[1];
+          void savePin(this.store, this.id, m[1]).catch(() => {});
+        } else if ((m = /^SERVERCERT_MISMATCH=(\S+)/.exec(line))) {
+          this.mismatchPin = m[1];
+        } else {
+          this.scanLine(line);
+        }
+      }
+    };
+    child.stdout!.setEncoding("utf8").on("data", onOut);
+    child.stderr!.setEncoding("utf8").on("data", onOut);
+    child.stdin?.on("error", () => {});
+    child.on("error", (e) => {
+      this.lastError = `spawn failed: ${e.message}`;
+      this.note(this.lastError);
+    });
+    child.on("close", (code) => this.onScriptExit(child, code));
+    this.setState(phase === "up" ? "starting" : "authenticating");
+  }
+
+  /**
+   * `compose up -d --build <service>` for this connection: creates the container the
+   * scripts live in, and rebuilds it so a regenerated connector folder takes effect.
+   * Already up and unchanged is a no-op, so Start can always run it.
+   */
+  private async composeUp(service: string): Promise<void> {
+    const file = resolveSafe(COMPOSE_FILE);
+    if (!fsSync.existsSync(file)) await regenerateCompose(); // deleted by hand: write it again
+    const dockerHost = await composeDockerHost();
+    const { args, notes } = await prepareCompose(COMPOSE_CMD, file, ["up", "-d", "--build", service], dockerHost);
+    for (const n of notes) this.note(n);
+    const cmd = [...COMPOSE_CMD, "-f", file, ...args];
+    this.note(`$ ${cmd.map(quoteArg).join(" ")}`);
+    this.attach(
+      spawn(cmd[0], cmd.slice(1), {
+        cwd: path.dirname(file),
+        env: dockerHost ? { ...process.env, DOCKER_HOST: dockerHost } : process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+      "up",
+    );
+  }
+
+  /** Run one of the connector's scripts, streaming its output into the session log. */
+  private runScript(args: string[], phase: "cert" | "login" | "otp", stdin?: string): void {
+    const cmd = [DOCKER_BIN, "exec", "-i", this.container, ...args];
+    this.note(`$ ${cmd.map(quoteArg).join(" ")}`);
+    const child = spawn(cmd[0], cmd.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+    this.attach(child, phase);
+    // the one-time code goes in on stdin, so it never shows up in a process list
+    if (stdin !== undefined) {
+      child.stdin!.write(`${stdin}\n`);
+      child.stdin!.end();
+    }
+  }
+
+  /** login.sh / set-otp.sh finished: 0 = connected, 10 = needs a code, else failed. */
+  private onScriptExit(child: ChildProcess, code: number | null): void {
+    if (this.child !== child) return;
+    this.child = null;
+    const phase = this.scriptPhase;
+    this.scriptPhase = null;
+    this.exitCode = code;
+    if (this.stopRequested) {
+      this.stopRequested = false;
+      this.setState("stopped");
+      return;
+    }
+    if (code === 0) {
+      this.prompt = null;
+      // the container is up: openconnect reads the certificate first when nothing is
+      // pinned yet, openvpn always runs start.sh, which only stages its .ovpn
+      if (phase === "up") {
+        const p = this.profile();
+        const stage = p.type === "openvpn" || !p.servercert;
+        return this.runScript([stage ? "start.sh" : "run.sh"], stage ? "cert" : "login");
+      }
+      // the certificate step only pins; the login is the next script
+      if (phase === "cert") return this.runScript(["run.sh"], "login");
+      this.markConnected();
+      this.watchTunnel();
+      return;
+    }
+    if (code === 10) {
+      this.lastError = null;
+      const manual = this.profile().type === "openvpn" && this.profile().manualOtp;
+      this.ask({ kind: "otp", text: manual ? "One-time code (goes next to the password)" : "One-time code", secret: false });
+      return;
+    }
+    if (code === 11) {
+      this.lastError = "pinned server certificate does not match";
+      this.prompt = {
+        id: ++this.promptSeq,
+        kind: "cert",
+        text: "The pinned server certificate no longer matches. The server now presents:",
+        reason: "pinned certificate mismatch",
+        pin: this.mismatchPin ?? undefined,
+        secret: false,
+        live: false, // only "Trust & pin" makes sense: the script already exited
+      };
+      this.setState("exited");
+      return;
+    }
+    const script = phase === "up" ? "compose up" : phase === "otp" ? "set-otp.sh" : phase === "cert" ? "start.sh" : "run.sh";
+    this.lastError = this.log.lastLine() || `${script} exited with code ${code}`;
+    // A wrong code is worth another try rather than a dead session — except with manual
+    // OTP, where the code went in next to the password: openvpn made its one attempt
+    // with it and there is no cookie or pin to resume from, so Start runs the lot again.
+    const p = this.profile();
+    const oneShot = p.type === "openvpn" && p.manualOtp;
+    if (phase === "otp" && !oneShot) this.ask({ kind: "otp", text: "One-time code (the last one was rejected)", secret: false });
+    else this.setState("exited");
+  }
+
+  /** openconnect runs inside the container, so poll it to notice a dropped tunnel. */
+  private watchTunnel(): void {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = setInterval(() => {
+      if (this.state !== "connected" || this.child) return;
+      const c = spawn(DOCKER_BIN, ["exec", this.container, "pgrep", "-x", this.proc], { stdio: "ignore" });
+      c.on("error", () => {});
+      c.on("close", (code) => {
+        if (code === 0 || this.state !== "connected") return;
+        this.clearWatch();
+        this.ip = this.since = null;
+        this.lastError = "the tunnel is no longer running in the container";
+        this.note(this.lastError);
+        this.setState("exited");
+      });
+    }, 15_000);
+    this.watchTimer.unref();
+  }
+
+  private clearWatch(): void {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
+  }
+
   private onExit(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     if (this.child !== child) return;
     this.child = null;
-    for (const t of [this.promptTimer, this.killTimer, this.totpTimer]) if (t) clearTimeout(t);
-    this.promptTimer = this.killTimer = this.totpTimer = null;
+    for (const t of [this.promptTimer, this.killTimer]) if (t) clearTimeout(t);
+    this.promptTimer = this.killTimer = null;
     this.partial = "";
     this.exitCode = code;
+    if (code && !this.lastError) this.lastError = this.log.lastLine() || `openconnect exited with code ${code}`;
     this.ip = this.since = null;
     this.prompt = null;
     this.note(`openconnect exited (${signal ? `signal ${signal}` : `code ${code}`})`);
@@ -398,36 +609,13 @@ export class Session extends EventEmitter {
       return this.ask({ kind: "password", text, secret: true });
     }
     if (isOtp || isPass) {
-      // second "Password:" after the real password is almost always the OTP
-      if (p.totpSecret) return this.autoTotp(p.totpSecret, text);
+      // second "Password:" after the real password is almost always the OTP;
+      // these arrive by mail/SMS, so a human answers them in the UI
       return this.ask({ kind: "otp", text, secret: false });
     }
     this.ask({ kind: "text", text, secret: false });
   }
 
-  private autoTotp(secret: string, text: string): void {
-    const now = Date.now();
-    const ctr = totpCounter(now);
-    if (ctr === this.lastTotpCounter) {
-      // servers usually reject a reused code; wait for the next window
-      const wait = (ctr + 1) * TOTP_STEP * 1000 - now + 750;
-      this.note(`TOTP code already used, waiting ${Math.ceil(wait / 1000)}s for a fresh one`);
-      this.totpTimer = setTimeout(() => {
-        this.totpTimer = null;
-        if (this.child && this.partial.trim() === text) this.autoTotp(secret, text);
-      }, wait);
-      return;
-    }
-    let code: string;
-    try {
-      code = totp(secret, now);
-    } catch (e) {
-      this.note(`TOTP secret unusable (${(e as Error).message}), asking instead`);
-      return this.ask({ kind: "otp", text, secret: false });
-    }
-    this.lastTotpCounter = ctr;
-    this.autoAnswer(code, true, "totp");
-  }
 
   private ask(p: Omit<Prompt, "id" | "live">): void {
     this.prompt = { ...p, id: ++this.promptSeq, live: true };
@@ -447,6 +635,19 @@ export class Session extends EventEmitter {
 
   /** Answer the current prompt, or just push a line into openconnect's stdin. */
   send(value: string): void {
+    if (this.scripted) {
+      if (this.child) throw new HttpError(409, "a login is already running");
+      if (!value.trim()) throw new HttpError(400, "no code given");
+      // a code can arrive after a MulVCM restart, when nothing set these up yet
+      const p = this.profile();
+      if (!p.container) throw new HttpError(400, "profile has no container");
+      this.container = p.container;
+      this.proc = procOf(p);
+      this.prompt = null;
+      this.log.push("********  [otp]\n");
+      this.runScript(["set-otp.sh"], "otp", value.trim());
+      return;
+    }
     if (!this.child) throw new HttpError(409, "openconnect is not running");
     const pr = this.prompt;
     if (pr?.kind === "password") this.answered.password = true;

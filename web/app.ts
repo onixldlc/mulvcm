@@ -25,9 +25,12 @@ interface SessionInfo {
   nextRestartAt: number | null;
 }
 
+type VpnKind = "openconnect" | "openvpn";
+
 interface ProfileView {
   id: string;
   name: string;
+  type: VpnKind;
   container: string;
   server: string;
   protocol: string;
@@ -35,14 +38,20 @@ interface ProfileView {
   authgroup: string;
   servercert: string;
   extraArgs: string;
+  hasOtp: boolean;
+  manualOtp: boolean;
+  /** openvpn: a .ovpn is already in connector/<name>/openvpn/ */
+  ovpnConfig: boolean;
+  verbose: boolean;
   autoStart: boolean;
   autoRestart: boolean;
   autoTrustCert: boolean;
   hasPassword: boolean;
-  hasTotp: boolean;
   envFile: string;
   session: SessionInfo;
 }
+
+interface EngineStatus { ok: boolean; bin: string; socket: string; mounted: boolean; version: string; error: string }
 
 interface Entry { path: string; type: "file" | "dir"; size: number }
 interface JobInfo { id: string; title: string; cmd: string[]; startedAt: number; endedAt: number | null; exitCode: number | null; running: boolean }
@@ -116,9 +125,36 @@ $("#token-form").addEventListener("submit", () => {
   boot();
 });
 
+// ------------------------------------------------------------------ container engine
+
+// Start/Restart run `docker exec`, so they only work when the host socket is
+// mounted into this container. Until MulVCM says it reached an engine, both stay
+// greyed out and the header says why.
+let engine: EngineStatus = { ok: false, bin: "docker", socket: "", mounted: false, version: "", error: "checking…" };
+
+const engineHint = (): string =>
+  engine.ok ? `${engine.bin} ${engine.version}` : `${engine.bin} not available — ${engine.error || "no engine"}`;
+
+function renderEngine(): void {
+  const el = $("#engine");
+  el.textContent = engine.ok ? "" : "no docker";
+  el.title = engineHint();
+  el.hidden = engine.ok;
+}
+
+function setEngine(s: EngineStatus): void {
+  const was = engine.ok;
+  engine = s;
+  renderEngine();
+  if (was === s.ok) return;
+  const p = profiles.find((x) => x.id === selected);
+  if (p && document.getElementById("vpn-head")) renderVpnHead(p);
+}
+
 // ------------------------------------------------------------------ tabs
 
-let currentTab = store("mulvcm.tab") ?? "vpn";
+const TABS = ["vpn", "files"]; // proxies/compose exist but are parked
+let currentTab = TABS.includes(store("mulvcm.tab") ?? "") ? store("mulvcm.tab")! : "vpn";
 function showTab(name: string): void {
   currentTab = name;
   store("mulvcm.tab", name);
@@ -227,9 +263,9 @@ function renderVpnHead(p: ProfileView): void {
   $("#vpn-head").innerHTML = `
     <h2>${esc(p.name)}</h2><span class="badge st-${s.state}">${esc(stateLabel(s))}</span>
     <span class="grow"></span>
-    <button data-act="start" class="primary" ${running ? "disabled" : ""}>Start</button>
+    <button data-act="start" class="${engine.ok ? "primary" : ""}" ${running || !engine.ok ? "disabled" : ""} title="${esc(engineHint())}">Start</button>
     <button data-act="stop" ${!running && !s.nextRestartAt ? "disabled" : ""}>Stop</button>
-    <button data-act="restart">Restart</button>
+    <button data-act="restart" ${engine.ok ? "" : "disabled"} title="${esc(engineHint())}">Restart</button>
     <button data-act="edit">Edit</button>
     <button data-act="delete" class="danger">Delete</button>`;
   $("#vpn-head").querySelectorAll<HTMLButtonElement>("button[data-act]").forEach((b) =>
@@ -237,8 +273,14 @@ function renderVpnHead(p: ProfileView): void {
       const act = b.dataset.act!;
       if (act === "edit") return openProfileDialog(p);
       if (act === "delete") {
-        if (confirm(`Delete connection "${p.name}"? Running openconnect will be stopped.`)) {
-          void api("DELETE", `/api/profiles/${p.id}`).then(loadProfiles).catch((e: Error) => toast(e.message));
+        const files = p.envFile ? `\n\nThis deletes its files too:\n  ${p.envFile}\n  connector/${p.envFile.slice(p.envFile.lastIndexOf("/") + 1, -4)}/\nand drops its service from docker-compose.yml.` : "";
+        if (confirm(`Delete connection "${p.name}"? Running openconnect will be stopped.${files}`)) {
+          void api("DELETE", `/api/profiles/${p.id}`)
+            .then(() => {
+              if (selected === p.id) selected = null;
+              return loadProfiles();
+            })
+            .catch((e: Error) => toast(e.message));
         }
         return;
       }
@@ -247,14 +289,19 @@ function renderVpnHead(p: ProfileView): void {
   );
   const bits = [
     `<span>server <b>${esc(p.server)}</b></span>`,
-    `<span>${esc(p.protocol)}</span>`,
+    p.type === "openvpn" ? `<span>openvpn</span>` : `<span>openconnect <b>${esc(p.protocol)}</b></span>`,
     `<span>in <b>${esc(p.container)}</b></span>`,
     s.ip ? `<span>ip <b>${esc(s.ip)}</b></span>` : "",
     s.since ? `<span>up ${ago(s.since)}</span>` : "",
     p.servercert ? `<span title="${esc(p.servercert)}">pinned <b>${esc(p.servercert.slice(0, 22))}…</b> <a href="#" id="clear-pin">clear</a></span>` : "",
-    p.hasTotp ? `<span>TOTP auto</span>` : "",
+    p.hasOtp
+      ? `<span>OTP at login${p.type === "openvpn" && p.manualOtp ? " <b>next to the password</b>" : ""}</span>`
+      : `<span>no OTP — connects on its own</span>`,
+    p.verbose ? `<span>verbose -v</span>` : "",
+    s.state === "exited" && s.exitCode !== null ? `<span>exit code <b>${esc(s.exitCode)}</b></span>` : "",
     p.envFile ? `<span>config <b>${esc(p.envFile)}</b></span>` : "",
     s.lastError ? `<span class="err">${esc(s.lastError)}</span>` : "",
+    engine.ok ? "" : `<span class="err">${esc(engineHint())}</span>`,
   ];
   $("#vpn-meta").innerHTML = bits.join("");
   document.getElementById("clear-pin")?.addEventListener("click", (e) => {
@@ -390,17 +437,57 @@ function openProfileDialog(p: ProfileView | null): void {
   $("#profile-title").textContent = p ? `Edit ${p.name}` : "New connection";
   const note = $("#profile-envnote");
   note.hidden = !p?.envFile;
-  note.textContent = p?.envFile ? `Linked to ${p.envFile}: non-empty OC_* values there override this form (edit them in Files). Pinned certs are saved there.` : "";
+  note.textContent = p?.envFile ? `Linked to ${p.envFile}: non-empty OC_* values there override this form (edit them in Files).` : "";
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
-  const v = p ?? { name: "", server: "", protocol: "anyconnect", container: "", user: "", authgroup: "", servercert: "", extraArgs: "", autoStart: false, autoRestart: true, autoTrustCert: false, hasPassword: false, hasTotp: false };
-  for (const k of ["name", "server", "protocol", "container", "user", "authgroup", "servercert", "extraArgs"] as const) f[k].value = v[k];
-  for (const k of ["autoStart", "autoRestart", "autoTrustCert"] as const) f[k].checked = v[k];
+  const v = p ?? { name: "", type: "openconnect" as VpnKind, server: "", protocol: "anyconnect", container: "", user: "", hasOtp: true, manualOtp: true, ovpnConfig: false, hasPassword: false };
+  for (const k of ["name", "type", "server", "protocol", "container", "user"] as const) f[k].value = v[k];
+  f.hasOtp.checked = v.hasOtp;
+  f.manualOtp.checked = v.manualOtp;
+  f.ovpnConfig.value = "";
+  f.ovpnConfig.placeholder = v.ovpnConfig
+    ? "a config is already in place — paste a new .ovpn (or its base64) to replace it"
+    : "paste the .ovpn here, or its base64 — saved to connector/<name>/openvpn/client.ovpn";
+  followType();
   f.password.placeholder = v.hasPassword ? "(stored — leave empty to keep)" : "optional — asked at connect if empty";
-  f.totpSecret.placeholder = v.hasTotp ? "(stored — leave empty to keep)" : "base32 or otpauth://… — optional, auto-answers OTP";
-  f.clearPassword.parentElement!.hidden = !v.hasPassword;
-  f.clearTotp.parentElement!.hidden = !v.hasTotp;
   void refreshContainers();
   dlg.showModal();
+}
+
+/**
+ * openvpn takes its remote and its protocol from the .ovpn file, so those two fields
+ * step aside for it and the dialog says where the config goes instead.
+ */
+function followType(): void {
+  const f = form.elements as unknown as Record<string, HTMLInputElement>;
+  const ovpn = f.type.value === "openvpn";
+  $("#row-protocol").hidden = ovpn;
+  $("#row-ovpnconfig").hidden = !ovpn;
+  f.server.required = !ovpn;
+  f.server.placeholder = ovpn ? "optional — the .ovpn's own remote is used" : "vpn.example.com/group";
+  const note = $("#profile-ovpnnote");
+  note.hidden = !ovpn;
+  note.textContent = ovpn
+    ? "The config is saved to connector/<name>/openvpn/, mounted into the container, and kept when the connector is regenerated. You can also edit it in the Files tab."
+    : "";
+  followOtp();
+}
+
+/** manual OTP only means anything while a code is asked for, and only for openvpn. */
+function followOtp(): void {
+  const f = form.elements as unknown as Record<string, HTMLInputElement>;
+  const row = $("#row-manualotp");
+  row.hidden = f.type.value !== "openvpn";
+  f.manualOtp.disabled = !f.hasOtp.checked;
+  row.classList.toggle("off", !f.hasOtp.checked);
+}
+
+interface ConnectorResult { name: string; container: string; dir: string; envFile: string; files: string[]; profile: ProfileView }
+
+/** Write connector/<name>/{Dockerfile,start.sh} + creds/<name>.env, nothing else. */
+async function createConnector(body: Record<string, unknown>): Promise<ProfileView> {
+  const made = await api<ConnectorResult>("POST", "/api/connectors", body);
+  toast(`Created connection ${made.name} (container ${made.container}):\n  ${made.files.join("\n  ")}`);
+  return made.profile;
 }
 
 form.addEventListener("submit", (e) => {
@@ -409,9 +496,11 @@ form.addEventListener("submit", (e) => {
   e.preventDefault();
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
   const body: Record<string, unknown> = {};
-  for (const k of ["name", "server", "protocol", "container", "user", "authgroup", "servercert", "extraArgs", "password", "totpSecret"]) body[k] = f[k].value;
-  for (const k of ["autoStart", "autoRestart", "autoTrustCert", "clearPassword", "clearTotp"]) body[k] = f[k].checked;
-  const req = editing ? api<ProfileView>("PUT", `/api/profiles/${editing.id}`, body) : api<ProfileView>("POST", "/api/profiles", body);
+  for (const k of ["name", "type", "server", "protocol", "container", "user", "password"]) body[k] = f[k].value;
+  if (f.type.value === "openvpn" && f.ovpnConfig.value.trim()) body.ovpnConfig = f.ovpnConfig.value;
+  body.hasOtp = f.hasOtp.checked;
+  body.manualOtp = f.manualOtp.checked;
+  const req = editing ? api<ProfileView>("PUT", `/api/profiles/${editing.id}`, body) : createConnector(body);
   req
     .then((p) => {
       dlg.close();
@@ -422,6 +511,8 @@ form.addEventListener("submit", (e) => {
     })
     .catch((err: Error) => toast(err.message));
 });
+$<HTMLSelectElement>("#profile-form select[name=type]").addEventListener("change", followType);
+$<HTMLInputElement>("#profile-form input[name=hasOtp]").addEventListener("change", followOtp);
 $("#vpn-new").addEventListener("click", () => openProfileDialog(null));
 
 // ======================================================================= FILES
@@ -432,7 +523,104 @@ let loadedContent = "";
 const fileText = $<HTMLTextAreaElement>("#file-content");
 const filePath = $<HTMLInputElement>("#file-path");
 const fileStatus = $("#file-status");
-const isDirty = () => fileText.value !== loadedContent;
+// A reload makes the browser restore what was typed in these two fields. The file
+// is re-fetched from the server anyway, and a restored value would otherwise look
+// like an unsaved edit ("Discard unsaved changes to new file?" on every refresh).
+fileText.value = "";
+filePath.value = "";
+
+// ------------------------------------------------------------------ editor
+// Monaco when its bundle is served from /vs (the image ships it), plain textarea
+// otherwise, so the tab still works if the bundle is missing.
+
+interface MonacoEditor {
+  getValue(): string;
+  setValue(v: string): void;
+  getModel(): object | null;
+  layout(): void;
+  addCommand(key: number, run: () => void): void;
+  onDidChangeModelContent(cb: () => void): void;
+}
+interface MonacoNS {
+  editor: {
+    create(el: HTMLElement, opts: Record<string, unknown>): MonacoEditor;
+    setModelLanguage(model: object, lang: string): void;
+  };
+  KeyMod: { CtrlCmd: number };
+  KeyCode: { KeyS: number };
+}
+declare const require: undefined | { config(o: unknown): void; (mods: string[], done: () => void): void };
+declare const monaco: MonacoNS;
+
+let editor: MonacoEditor | null = null;
+
+/** Monaco language id for a workspace path. */
+function languageOf(p: string): string {
+  const base = (p.split("/").pop() ?? "").toLowerCase();
+  if (/^(dockerfile|containerfile)/.test(base)) return "dockerfile";
+  if (base === ".env" || base.endsWith(".env")) return "ini";
+  if (/\.(ya?ml)$/.test(base)) return "yaml";
+  if (/\.(sh|bash)$/.test(base)) return "shell";
+  if (/\.json$/.test(base)) return "json";
+  if (/\.(conf|cfg|ini|properties)$/.test(base)) return "ini";
+  if (/\.md$/.test(base)) return "markdown";
+  if (/\.(js|mjs|cjs)$/.test(base)) return "javascript";
+  if (/\.ts$/.test(base)) return "typescript";
+  return "plaintext";
+}
+
+const editorValue = (): string => (editor ? editor.getValue() : fileText.value);
+
+function setEditorValue(text: string, path: string): void {
+  if (!editor) {
+    fileText.value = text;
+    return;
+  }
+  editor.setValue(text);
+  const model = editor.getModel();
+  if (model) monaco.editor.setModelLanguage(model, languageOf(path));
+}
+
+function mountEditor(): void {
+  if (typeof require === "undefined") return; // /vs/loader.js not served
+  require.config({ paths: { vs: "/vs" } });
+  require(["vs/editor/editor.main"], () => {
+    const host = $("#file-editor");
+    host.hidden = false;
+    fileText.hidden = true;
+    editor = monaco.editor.create(host, {
+      value: fileText.value,
+      language: languageOf(filePath.value),
+      theme: "vs-dark",
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize: 13,
+      fontFamily: getComputedStyle(document.body).getPropertyValue("--mono"),
+      fontLigatures: false,
+      tabSize: 2,
+      renderWhitespace: "selection",
+      scrollBeyondLastLine: false,
+    });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => void saveFile());
+    editor.onDidChangeModelContent(() => (fileStatus.textContent = isDirty() ? "modified" : ""));
+  });
+}
+
+const isDirty = () => editorValue() !== loadedContent;
+
+const expanded = new Set<string>(JSON.parse(store("mulvcm.expanded") ?? "[]") as string[]);
+
+const parentOf = (p: string): string => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+
+/** A row is visible only while every folder above it is open. */
+function underOpenFolders(p: string): boolean {
+  for (let d = parentOf(p); d; d = parentOf(d)) if (!expanded.has(d)) return false;
+  return true;
+}
+
+function expandTo(p: string): void {
+  for (let d = parentOf(p); d; d = parentOf(d)) expanded.add(d);
+}
 
 async function loadTree(): Promise<void> {
   try {
@@ -441,21 +629,34 @@ async function loadTree(): Promise<void> {
     fileStatus.textContent = (e as Error).message;
     return;
   }
+  renderTree();
+}
+
+function renderTree(): void {
+  store("mulvcm.expanded", JSON.stringify([...expanded]));
   const ul = $("#file-list");
-  ul.innerHTML = tree
-    .map((e) => {
-      const depth = e.path.split("/").length - 1;
-      const name = e.path.split("/").pop();
-      return `<li class="${e.type}${e.path === openPath ? " sel" : ""}" data-path="${esc(e.path)}" data-type="${e.type}" style="padding-left:${8 + depth * 14}px">${e.type === "dir" ? "▸ " : ""}${esc(name)}</li>`;
-    })
-    .join("") || `<li class="empty">workspace is empty</li>`;
+  const hasChildren = new Set(tree.map((e) => parentOf(e.path)));
+  ul.innerHTML =
+    tree
+      .filter((e) => underOpenFolders(e.path))
+      .map((e) => {
+        const depth = e.path.split("/").length - 1;
+        const name = e.path.split("/").pop();
+        const twisty = e.type === "dir" ? (!hasChildren.has(e.path) ? "· " : expanded.has(e.path) ? "▾ " : "▸ ") : "";
+        return `<li class="${e.type}${e.path === openPath ? " sel" : ""}" data-path="${esc(e.path)}" data-type="${e.type}" style="padding-left:${8 + depth * 14}px">${twisty}${esc(name)}</li>`;
+      })
+      .join("") || `<li class="empty">workspace is empty</li>`;
   ul.querySelectorAll<HTMLLIElement>("li[data-path]").forEach((li) =>
     li.addEventListener("click", () => {
+      const path = li.dataset.path!;
       if (li.dataset.type === "dir") {
-        if (!isDirty()) filePath.value = `${li.dataset.path}/`;
+        if (expanded.has(path)) expanded.delete(path);
+        else expanded.add(path);
+        if (!isDirty()) filePath.value = `${path}/`;
+        renderTree();
         return;
       }
-      void openFile(li.dataset.path!);
+      void openFile(path);
     }),
   );
 }
@@ -466,10 +667,11 @@ async function openFile(p: string): Promise<void> {
     const r = await api<{ content: string }>("GET", `/api/file?path=${encodeURIComponent(p)}`);
     openPath = p;
     loadedContent = r.content;
-    fileText.value = r.content;
     filePath.value = p;
+    setEditorValue(r.content, p);
     fileStatus.textContent = "";
     store("mulvcm.file", p);
+    expandTo(p);
     renderFileExtra();
     void loadTree();
   } catch (e) {
@@ -532,9 +734,11 @@ async function saveFile(): Promise<void> {
   const p = filePath.value.trim();
   if (!p || p.endsWith("/")) return toast("enter a file path");
   try {
-    await api("PUT", "/api/file", { path: p, content: fileText.value });
+    const content = editorValue();
+    await api("PUT", "/api/file", { path: p, content });
     openPath = p;
-    loadedContent = fileText.value;
+    loadedContent = content;
+    expandTo(p);
     fileStatus.textContent = `saved ${p} · ${new Date().toLocaleTimeString()}`;
     renderFileExtra();
     void loadTree();
@@ -552,10 +756,10 @@ $("#file-new").addEventListener("click", () => {
   if (!p) return;
   openPath = "";
   loadedContent = "";
-  fileText.value = "";
   filePath.value = p;
+  setEditorValue("", p);
   renderFileExtra();
-  fileText.focus();
+  if (!editor) fileText.focus();
 });
 $("#file-rename").addEventListener("click", () => {
   if (!openPath) return;
@@ -577,14 +781,15 @@ $("#file-delete").addEventListener("click", () => {
     .then(() => {
       openPath = "";
       loadedContent = "";
-      fileText.value = "";
       filePath.value = "";
+      setEditorValue("", "");
       renderFileExtra();
       void loadTree();
     })
     .catch((e: Error) => toast(e.message));
 });
 filePath.addEventListener("input", renderFileExtra);
+mountEditor();
 fileText.addEventListener("input", () => (fileStatus.textContent = isDirty() ? "modified" : ""));
 fileText.addEventListener("keydown", (e) => {
   if (e.key === "Tab") {
@@ -875,6 +1080,7 @@ function openEvents(): void {
     conn.textContent = "reconnecting…";
     conn.classList.remove("on");
   };
+  events.addEventListener("engine", (e) => setEngine(JSON.parse((e as MessageEvent).data) as EngineStatus));
   events.addEventListener("session", (e) => onSessionEvent(JSON.parse((e as MessageEvent).data) as SessionInfo));
   events.addEventListener("job", (e) => {
     const j = JSON.parse((e as MessageEvent).data) as JobInfo;
@@ -885,6 +1091,7 @@ function openEvents(): void {
 
 function boot(): void {
   if (!token) return askToken();
+  void api<EngineStatus>("GET", "/api/engine").then(setEngine).catch(() => {});
   loadProfiles()
     .then(() => {
       openEvents();

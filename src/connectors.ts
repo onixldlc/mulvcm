@@ -5,21 +5,27 @@ import { readEnvSync, upsertEnvFile } from "./files.js";
 import type { Profile, ProfileStore } from "./store.js";
 
 /**
- * Connectors live in <workspace>/connectors/<name>/ with a Dockerfile and a .env.
- * An openconnect connector is one whose .env has an OC_SERVER key; MulVCM links it
- * to a VPN profile named <name> that execs into the container named <name>.
+ * Workspace layout:
+ *   connector/<name>/   Dockerfile + start.sh for that connection's container
+ *   creds/<name>.env    its credentials — the source of truth MulVCM reads and writes
+ *
+ * Any creds/*.env with an OC_SERVER line is a connection; MulVCM lists it under that
+ * file's name and execs openconnect into the container it names (OC_CONTAINER).
  */
 
-export const CONNECTORS_DIR = "connectors";
+export const CONNECTOR_DIR = "connector";
+export const CREDS_DIR = "creds";
 
 const ENV_MAP = {
+  name: "OC_NAME",
+  type: "VPN_TYPE",
   server: "OC_SERVER",
   protocol: "OC_PROTOCOL",
+  container: "OC_CONTAINER",
   user: "OC_USER",
   password: "OC_PASSWORD",
   authgroup: "OC_AUTHGROUP",
   servercert: "OC_SERVERCERT",
-  totpSecret: "OC_TOTP_SECRET",
   extraArgs: "OC_EXTRA_ARGS",
 } as const satisfies Partial<Record<keyof Profile, string>>;
 
@@ -30,26 +36,33 @@ export function effective(p: Profile): Profile {
   const out = { ...p };
   for (const [field, key] of Object.entries(ENV_MAP) as [keyof typeof ENV_MAP, string][]) {
     const v = env[key];
-    if (v) out[field] = v;
+    if (v) (out as unknown as Record<string, string>)[field] = v;
   }
+  if (out.type !== "openvpn") out.type = "openconnect"; // anything else is a typo
+  if (env.OC_HAS_OTP) out.hasOtp = env.OC_HAS_OTP !== "0";
+  if (env.OVPN_OTP_MANUAL) out.manualOtp = env.OVPN_OTP_MANUAL !== "0";
+  if (env.OC_VERBOSE) out.verbose = env.OC_VERBOSE !== "0";
   return out;
 }
 
-/** Create a profile for every openconnect connector that doesn't have one yet. */
+/** Create a profile for every creds/*.env that doesn't have one yet. */
 export function syncConnectors(store: ProfileStore): void {
-  const root = path.join(WORKSPACE, CONNECTORS_DIR);
-  let dirs: fs.Dirent[];
+  let files: string[];
   try {
-    dirs = fs.readdirSync(root, { withFileTypes: true });
+    files = fs.readdirSync(path.join(WORKSPACE, CREDS_DIR));
   } catch {
     return;
   }
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue;
-    const rel = `${CONNECTORS_DIR}/${d.name}/.env`;
-    if (!("OC_SERVER" in readEnvSync(rel))) continue;
+  for (const f of files) {
+    if (!f.endsWith(".env")) continue;
+    const rel = `${CREDS_DIR}/${f}`;
+    const env = readEnvSync(rel);
+    if (!("OC_SERVER" in env)) continue;
     if (store.list().some((p) => p.envFile === rel)) continue;
-    store.create({ name: d.name, container: d.name, envFile: rel });
+    const slug = f.slice(0, -4);
+    // OC_NAME is the name as it was typed; the file name is its lowercase form
+    const name = env.OC_NAME || slug;
+    store.create({ name, container: env.OC_CONTAINER || `VPN-${name}`, envFile: rel });
   }
 }
 
