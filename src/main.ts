@@ -89,7 +89,8 @@ function profileView(id: string) {
   const conn = eff.connFile ? readConnSync(eff.connFile) : null;
   const publish = conn?.ports.publish ?? null;
   const httpPort = conn?.ports.http ?? 0;
-  return { ...publicProfile(eff), ovpnConfig, wgConfig, configFile, hasOtpSecret, publish, httpPort, session: vpn.info(id) };
+  const keepalive = conn?.keepalive ?? null;
+  return { ...publicProfile(eff), ovpnConfig, wgConfig, configFile, hasOtpSecret, publish, httpPort, keepalive, session: vpn.info(id) };
 }
 
 /** creds/<name>.json — the file a connection is generated from. */

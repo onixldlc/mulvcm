@@ -208,6 +208,7 @@ openconnect or openvpn settings, and switching the type drops the old section:
 | `agent.token` | bearer token for the agent's API; generated, keep it secret |
 | `ports.http` | host port MulVCM picked for nginx (published on `127.0.0.1`, container `443`); absent when `ports.publish` is set |
 | `ports.publish` | the host ports, as compose lines (below); replaces `ports.http` |
+| `keepalive` | `{ "method": "ping"\|"curl", "target": "…", "every": 30, "fails": 3 }` — see [Keep alive](#keep-alive) |
 
 It is re-read at every Start and sent to the agent with every connect, so changing it
 needs no restart of MulVCM or of the container. **Trust & pin** writes
@@ -245,10 +246,44 @@ its build stage. Rebuilding MulVCM, then a connector, updates it. It does:
 - **autostart**: with OTP off, or OTP on with a secret, the tunnel comes up when the
   container starts; otherwise it waits for a code;
 - **microsocks** on `:1080`, only with `DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION` (same backoff);
+- **keep alive**: pings or curls one target through the tunnel, so the VPN never idles
+  out ([below](#keep-alive));
 - **SIGTERM** (`docker stop`) takes the tunnel down cleanly before exiting.
 
 States: `down`, `connecting`, `needs_otp`, `up`, `cert_mismatch`, `failed`. A tunnel that
-goes away while `up` turns `failed`.
+goes away by itself while `up` (the client exits, or keep alive gets no answer) is
+**lost**: the agent reports `failed` and **exits, which stops the container**. It does not
+retry on its own; the compose restart policy decides:
+
+| connection | `restart:` | after a lost tunnel |
+|---|---|---|
+| OTP off, or OTP with a secret | `unless-stopped` | the container starts again and the agent connects by itself |
+| OTP with a typed code | `"no"` | stays stopped until someone starts it with a new code |
+
+A `down` you ask for (`ctl down`, Stop, a new code with `ctl otp`) is never a loss.
+
+### Keep alive
+
+Set in the connection dialog (**Keep alive**: off / ping / curl + a target), or as
+`keepalive` in `creds/<name>.json`. Every `every` seconds (10–300, default 30) while the
+tunnel is up, the agent sends one probe to a host **inside the VPN**; `fails` misses in a
+row (1–10, default 3) mean the tunnel is lost (above). The traffic itself keeps servers
+that drop idle sessions from dropping this one.
+
+There is no command to configure, only a target. The agent builds the whole command line
+itself and runs it without a shell:
+
+| method | target | runs |
+|---|---|---|
+| `ping` | a host name or IP: `10.0.0.1`, `gw.corp.example` | `ping -n -c 1 -W 6 <target>` |
+| `curl` | `http(s)://host[:port][/path]` only, no `user:pw@`, `?query` or `#fragment` | `curl -q -sS -o /dev/null -k --max-time 8 --max-redirs 0 --proto =http,https --noproxy * <url>` |
+
+A target with anything else (a leading `-`, spaces, `;`, `$(…)`, another scheme) is refused
+when the connection is saved (MulVCM checks it) and again by the agent, which then leaves
+keep alive off and logs why. For curl any HTTP answer counts, error pages included: the
+question is "does the tunnel carry traffic", not "is the site healthy" (hence `-k` too).
+The agent reads `keepalive` from the mounted file on every probe, so changing it needs
+no reconnect.
 
 ### API
 
@@ -308,6 +343,54 @@ Only a connection that waits for a typed code needs MulVCM.
 
 Connectors keep running when MulVCM stops. When MulVCM starts again it asks every agent
 for its state, so a tunnel that stayed up shows as connected.
+
+### Changing a running connector without reconnecting
+
+Recreating a connector container (`docker compose up` after a compose change, a rebuild)
+drops its tunnel, and with a typed one-time code that means a new code. Most changes do
+not need that. Everything below works from the host with `docker exec` / `podman exec`
+alone, so it also works where MulVCM must not hold the engine socket (critical hosts: run
+MulVCM with `-f docker/compose.nosock.yml` for editing, and run these yourself).
+
+| change | how it takes effect | tunnel |
+|---|---|---|
+| `connector/<name>/nginx/*.conf` (sites, proxies, `server_name`) | save the file: the agent sees it within 2 s, makes certificates for new TLS `server_name`s, runs `nginx -t` and reloads. By hand: `ctl reload` | stays up |
+| a broken nginx config | `nginx -t` fails, the running nginx keeps the old config; fix and save again | stays up |
+| `keepalive` in `creds/<name>.json` | read on the next probe | stays up |
+| other `creds/<name>.json` settings (server, user, OTP, …) | used by the next connect: `ctl up`, or `ctl otp <code>` | reconnects |
+| `connector/<name>/conf/` (`.ovpn`, wg `.conf`) | used by the next connect | reconnects |
+| `ports`, the Dockerfile, a new MulVCM / agent version | needs the container recreated (`docker compose up -d <name>`) | **dropped** — plan these before connecting |
+
+Both folders are bind-mounted read-only into the container (`nginx/` on
+`/etc/nginx/conf.d`, the `.json` on `/etc/mulvcm/connection.json`), so the edit can come
+from MulVCM's Files tab, your editor on the host, or `git pull`; nothing has to be copied
+in. MulVCM writes the `.json` in place, so the single-file mount keeps seeing it.
+
+From the host, by container name (`VPN-<name>` unless set):
+
+```sh
+# what is it doing
+docker exec VPN-corp mulvcm-agent ctl status
+docker exec VPN-corp mulvcm-agent ctl logs -f
+
+# nginx: test + reload now (instead of waiting for the file watcher)
+docker exec VPN-corp mulvcm-agent ctl reload
+docker exec VPN-corp nginx -t                 # just test, change nothing
+
+# the tunnel
+docker exec VPN-corp mulvcm-agent ctl up       # connect (cookie / OTP secret, or asks)
+docker exec VPN-corp mulvcm-agent ctl otp 123456
+docker exec VPN-corp mulvcm-agent ctl down
+
+# any API route; the token is read from the mounted .json, never typed
+docker exec VPN-corp mulvcm-agent ctl GET /status
+echo '{"code":"123456"}' | docker exec -i VPN-corp mulvcm-agent ctl POST /otp
+```
+
+`podman exec` takes the same arguments. `ctl` exits 0 on success and 1 otherwise, so it
+fits scripts and cron (`… ctl reload || alert`). None of this joins a network or needs
+the socket inside any container: the engine runs the command in the connector, which
+talks to its own agent on `127.0.0.1:7070`.
 
 ## Connection types
 

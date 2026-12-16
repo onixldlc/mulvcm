@@ -4,6 +4,7 @@ import fsSync from "node:fs";
 import { parseEnv, resolveSafe, writeText } from "./files.js";
 import { PROXY_TUN, TERMINALS, WEB_TERMINAL_URL } from "./config.js";
 import type { VpnType } from "./store.js";
+import type { KeepAlive } from "./keepalive.js";
 
 /**
  * creds/<name>.json — one connection, read by MulVCM and (mounted read-only on
@@ -45,6 +46,8 @@ export interface ConnFile {
    * this token; allowOrigin = the only web-terminal page it accepts
    */
   terminal?: { token: string; allowOrigin?: string };
+  /** ping/curl through the tunnel; misses in a row stop the container (src/keepalive.ts) */
+  keepalive?: KeepAlive;
   /** DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION only: microsocks + the API on the network */
   proxyTun?: boolean;
   verbose?: boolean;
@@ -133,6 +136,7 @@ export function tidy(c: ConnFile): ConnFile {
     out.wireguard = { config: c.wireguard?.config ?? "" };
   }
   if (c.verbose) out.verbose = true;
+  if (c.keepalive?.method) out.keepalive = c.keepalive;
   out.agent = { token: c.agent.token || newAgentToken() };
   // isolation is off: the agent runs microsocks and opens its API to the network
   if (PROXY_TUN) out.proxyTun = true;

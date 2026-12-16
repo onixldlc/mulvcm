@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -453,4 +454,122 @@ server {
 	if made, _ := issueSiteCerts(conf, live, true); strings.Join(made, ",") != "new.example.org" {
 		t.Fatalf("reload made %v", made)
 	}
+}
+
+func TestKeepAliveProbeIsFixed(t *testing.T) {
+	ok := []struct {
+		k    KeepAlive
+		want []string
+	}{
+		{KeepAlive{Method: "ping", Target: "10.0.0.1"}, []string{"ping", "-n", "-c", "1", "-W", "6", "10.0.0.1"}},
+		{KeepAlive{Method: "ping", Target: "gw.corp.example"}, []string{"ping", "-n", "-c", "1", "-W", "6", "gw.corp.example"}},
+		{KeepAlive{Method: "curl", Target: "https://intra.example:8443/health"}, []string{"curl", "-q", "-sS", "-o", "/dev/null", "-k", "--max-time", "8", "--max-redirs", "0", "--proto", "=http,https", "--noproxy", "*", "https://intra.example:8443/health"}},
+		{KeepAlive{Method: "curl", Target: "http://[fd00::1]/"}, nil},
+	}
+	for _, c := range ok {
+		p, err := newProbe(&c.k)
+		if err != nil || p == nil {
+			t.Fatalf("%+v refused: %v", c.k, err)
+		}
+		got := append([]string{p.spec.name}, p.spec.args...)
+		if c.want != nil && strings.Join(got, " ") != strings.Join(c.want, " ") {
+			t.Fatalf("%+v -> %q", c.k, got)
+		}
+	}
+	bad := []KeepAlive{
+		{Method: "sh", Target: "10.0.0.1"},
+		{Method: "ping", Target: "-f 10.0.0.1"},
+		{Method: "ping", Target: "10.0.0.1; reboot"},
+		{Method: "ping", Target: "$(id)"},
+		{Method: "ping", Target: "a b"},
+		{Method: "ping", Target: "http://x"},
+		{Method: "curl", Target: "-o/etc/passwd http://x"},
+		{Method: "curl", Target: "file:///etc/passwd"},
+		{Method: "curl", Target: "ftp://x/"},
+		{Method: "curl", Target: "http://user:pw@x/"},
+		{Method: "curl", Target: "http://x/?a=1"},
+		{Method: "curl", Target: "http://x/#f"},
+		{Method: "curl", Target: "http://x:99999/"},
+		{Method: "curl", Target: "http://-x/"},
+		{Method: "curl", Target: "x.example"},
+	}
+	for _, k := range bad {
+		if p, err := newProbe(&k); err == nil {
+			t.Fatalf("%+v accepted: %q", k, p.spec.args)
+		}
+	}
+	if p, _ := newProbe(&KeepAlive{Method: "ping", Target: "h", Every: 1, Fails: 99}); p.every != 10*time.Second || p.fails != 10 {
+		t.Fatalf("limits not applied: %v %d", p.every, p.fails)
+	}
+	if p, err := newProbe(nil); p != nil || err != nil {
+		t.Fatal("no section must mean no probe")
+	}
+}
+
+// up, then the probe stops answering: failed + Dead closed (the agent exits).
+// A deliberate down never counts as lost.
+func TestKeepAliveLostKillsAgent(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "openconnect", "otp": map[string]any{"enabled": false},
+		"openconnect": map[string]any{"server": "vpn.example", "servercert": "pin-sha256:AAAA="}})
+	bin := filepath.Dir(must(exec.LookPath("openconnect")))
+	_ = os.WriteFile(filepath.Join(bin, "ping"), []byte("#!/bin/sh\n[ -f \"$FAKE/pingok\" ] || { echo 'no answer from '\"$*\"; exit 1; }\necho \"$*\" > \"$FAKE/ping_args\"\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(h.fake, "pingok"), nil, 0o644)
+
+	// a deliberate down is no loss
+	if _, st := h.call("POST", "/up", ""); st.State != StateUp {
+		t.Fatalf("up: %+v", st)
+	}
+	h.call("POST", "/down", "")
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case <-h.s.Dead():
+		t.Fatal("a requested down counted as a lost tunnel")
+	default:
+	}
+
+	if _, st := h.call("POST", "/up", ""); st.State != StateUp {
+		t.Fatalf("up again: %+v", st)
+	}
+	// added to the mounted file while up: picked up without a reconnect
+	ka := &KeepAlive{Method: "ping", Target: "10.0.0.1", Fails: 2}
+	var raw map[string]any
+	_ = json.Unmarshal([]byte(must(os.ReadFile(h.paths.Config))), &raw)
+	raw["keepalive"] = ka
+	_ = os.WriteFile(h.paths.Config, must(json.Marshal(raw)), 0o600)
+	pr, _ := newProbe(ka)
+	pr.every = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.s.keepaliveWith(ctx, func(k *KeepAlive) (*probe, error) {
+		if k == nil || *k != *ka {
+			return nil, nil
+		}
+		return pr, nil
+	}, 100*time.Millisecond)
+
+	time.Sleep(400 * time.Millisecond)
+	if got := h.read("ping_args"); got != "-n -c 1 -W 6 10.0.0.1" {
+		t.Fatalf("ping ran with %q", got)
+	}
+	select {
+	case <-h.s.Dead():
+		t.Fatal("dead while the probe answers")
+	default:
+	}
+	_ = os.Remove(filepath.Join(h.fake, "pingok"))
+	select {
+	case <-h.s.Dead():
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe misses did not end the agent")
+	}
+	if st := h.s.Status(); st.State != StateFailed || !strings.Contains(st.Error, "keepalive") {
+		t.Fatalf("after loss: %+v", st)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }

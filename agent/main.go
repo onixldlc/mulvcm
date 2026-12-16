@@ -101,6 +101,7 @@ func runAgent(ctx context.Context, paths Paths, stdout io.Writer) error {
 		go term.loop(childCtx)
 	}
 	go s.watch(childCtx, 3*time.Second)
+	go s.keepalive(childCtx)
 	go watchNginxConf(childCtx, paths, log, 2*time.Second)
 
 	addr := listenAddr(paths, cfg)
@@ -117,12 +118,17 @@ func runAgent(ctx context.Context, paths Paths, stdout io.Writer) error {
 		}
 	}
 
+	var exitErr error
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("API: %v", err)
 		}
+	case <-s.Dead():
+		// exit non-zero: the container stops, its restart policy takes it from here
+		exitErr = fmt.Errorf("tunnel lost (%s); stopping the container", s.DeadWhy())
+		log.Printf("%v", exitErr)
 	}
 	log.Printf("shutting down")
 	s.Down()
@@ -131,7 +137,7 @@ func runAgent(ctx context.Context, paths Paths, stdout io.Writer) error {
 	_ = srv.Shutdown(sctx)
 	stopChildren()
 	time.Sleep(200 * time.Millisecond) // let the supervisors stop their children
-	return nil
+	return exitErr
 }
 
 const terminalPort = 7022

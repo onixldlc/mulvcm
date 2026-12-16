@@ -74,10 +74,16 @@ type Session struct {
 	busy    chan struct{} // closed when the running Up ends
 
 	socks, nginx *supervisor
+
+	// closed once the tunnel was up and is gone (lost): runAgent exits and the container
+	// stops; its restart policy decides what comes next
+	dead     chan struct{}
+	deadWhy  string
+	deadOnce sync.Once
 }
 
 func NewSession(paths Paths, log *LogBuf) *Session {
-	return &Session{paths: paths, log: log, gotp: "quick-gotp", st: Status{State: StateDown}, changed: make(chan struct{})}
+	return &Session{paths: paths, log: log, gotp: "quick-gotp", st: Status{State: StateDown}, changed: make(chan struct{}), dead: make(chan struct{})}
 }
 
 func (s *Session) Status() Status {
@@ -206,6 +212,11 @@ func (s *Session) Up(cfg *Config, code string) (Status, error) {
 func (s *Session) Down() Status {
 	s.mu.Lock()
 	cancel, busy, drv := s.cancel, s.busy, s.drv
+	// asked for: not "up" any more before the client goes, so it is no loss
+	s.setLocked(func(st *Status) {
+		st.State = StateDown
+		st.IP, st.Since, st.Error, st.MismatchPin = "", "", "", ""
+	})
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -228,6 +239,10 @@ func (s *Session) Down() Status {
 func (s *Session) OTP(cfg *Config, code string) (Status, error) {
 	s.mu.Lock()
 	busy, drv := s.busy != nil, s.drv
+	if !busy && s.st.State == StateUp {
+		// a deliberate re-login: not "up" while the old tunnel goes, so it is no loss
+		s.setLocked(func(st *Status) { st.State = StateConnecting; st.IP, st.Since = "", "" })
+	}
 	s.mu.Unlock()
 	if busy {
 		return s.Status(), errBusy
@@ -254,17 +269,36 @@ func (s *Session) watch(ctx context.Context, every time.Duration) {
 		if !up || busy || drv == nil || drv.Alive() {
 			continue
 		}
-		s.mu.Lock()
-		if s.st.State == StateUp && s.busy == nil {
-			s.setLocked(func(st *Status) {
-				st.State = StateFailed
-				st.IP, st.Since = "", ""
-				st.Error = "the tunnel is no longer running"
-			})
-		}
-		s.mu.Unlock()
+		s.lost("the tunnel is no longer running")
 	}
 }
+
+// lost: a tunnel that was up went away by itself (the client exited, or keepalive got
+// no answer). The agent does not retry: it reports failed and exits, which stops the
+// container. Compose restarts it when nobody has to type anything (unless-stopped,
+// and the agent brings the tunnel up again at start); with a typed one-time code the
+// policy is "no", so it stays down until someone starts it with a new code.
+func (s *Session) lost(why string) {
+	s.mu.Lock()
+	if s.st.State != StateUp || s.busy != nil {
+		s.mu.Unlock() // went down on purpose meanwhile
+		return
+	}
+	s.setLocked(func(st *Status) {
+		st.State = StateFailed
+		st.IP, st.Since = "", ""
+		st.Error = why
+	})
+	s.mu.Unlock()
+	s.deadOnce.Do(func() {
+		s.deadWhy = why
+		close(s.dead)
+	})
+}
+
+// Dead is closed once the tunnel is lost; DeadWhy says why.
+func (s *Session) Dead() <-chan struct{} { return s.dead }
+func (s *Session) DeadWhy() string       { return s.deadWhy }
 
 // setPin records a pin fetched on first contact.
 func (s *Session) setPin(pin string) {

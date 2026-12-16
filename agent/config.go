@@ -22,6 +22,8 @@ type Config struct {
 	WireGuard   *WireGuard   `json:"wireguard,omitempty"`
 	Agent       AgentConf    `json:"agent"`
 	Verbose     bool         `json:"verbose,omitempty"`
+	// ping or curl through the tunnel; misses in a row = tunnel lost (keepalive.go)
+	KeepAlive *KeepAlive `json:"keepalive,omitempty"`
 	// DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS on MulVCM: run node-terminal (shells in this VPN)
 	Terminal *Terminal `json:"terminal,omitempty"`
 	// DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION on MulVCM: run microsocks (a

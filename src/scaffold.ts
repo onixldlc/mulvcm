@@ -8,6 +8,7 @@ import type { Profile, ProfileStore, VpnType } from "./store.js";
 import { HttpError } from "./util.js";
 import { CERT_FILE, renewCert } from "./certs.js";
 import { checkPublish, clashes, heldByOthers, usedPorts } from "./ports.js";
+import { checkKeepalive } from "./keepalive.js";
 
 /**
  * MulVCM owns the files of every connection:
@@ -75,6 +76,8 @@ export interface ConnectorInput {
    * MulVCM picks for nginx; null = go back to MulVCM's; absent on an edit = unchanged
    */
   publish?: string[] | null;
+  /** ping or curl one target through the tunnel; null/"off" = none; absent on an edit = unchanged */
+  keepalive?: { method: string; target: string; every?: number; fails?: number } | null;
 }
 
 export interface ConnectorResult {
@@ -740,6 +743,7 @@ export async function createConnector(store: ProfileStore, input: ConnectorInput
   if (await fs.stat(resolveSafe(dir)).catch(() => null)) throw new HttpError(409, `${dir} already exists`);
 
   const publish = Array.isArray(input.publish) ? await checkPublish(input.publish) : undefined;
+  const keepalive = checkKeepalive(input.keepalive);
   const conn: ConnFile = {
     name: label,
     type,
@@ -755,6 +759,7 @@ export async function createConnector(store: ProfileStore, input: ConnectorInput
     otp: { enabled: input.hasOtp !== false, secret: otpSecret, manual: input.manualOtp !== false },
     openconnect: { server: String(input.server ?? "").trim(), protocol: String(input.protocol ?? "").trim() || "anyconnect" },
     agent: { token: newAgentToken() },
+    ...(keepalive ? { keepalive } : {}),
   };
   const files = await writeTemplates(name, container, type);
   const saved = await writeConn(connFile, conn);
@@ -809,6 +814,11 @@ export async function updateConnector(profile: Profile, input: ConnectorInput): 
   if (!c.otp.enabled) c.otp.secret = "";
   else if (otpSecret) c.otp.secret = otpSecret;
   if (typeof input.manualOtp === "boolean") c.otp.manual = input.manualOtp;
+  if (input.keepalive !== undefined) {
+    const ka = checkKeepalive(input.keepalive);
+    if (ka) c.keepalive = ka;
+    else delete c.keepalive;
+  }
   // checked first: a taken port rejects the whole edit before anything is written
   if (input.publish === null && c.ports.publish) {
     // back to MulVCM's port: a free one, picked now

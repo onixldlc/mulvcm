@@ -187,6 +187,17 @@
           <button type="button" id="port-add" title="one per line, [ip:]host:container — nginx listens on 443; paste several lines at once">+ add port</button>
         </div>
       </div>
+      <div class="ports-row">
+        <span>Keep alive</span>
+        <div class="ka-line">
+          <select name="kaMethod" title="the agent pings / curls this target through the tunnel so the VPN never idles out; 3 misses in a row = tunnel lost, the container stops">
+            <option value="">off</option>
+            <option value="ping">ping</option>
+            <option value="curl">curl</option>
+          </select>
+          <input name="kaTarget" spellcheck="false" autocomplete="off" disabled placeholder="off">
+        </div>
+      </div>
       <p id="profile-ovpnnote" class="status" hidden></p>
       <menu>
         <button value="cancel" formnovalidate>Cancel</button>

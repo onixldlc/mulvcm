@@ -58,6 +58,8 @@ interface ProfileView {
   /** the connection's own host port lines; null = MulVCM publishes nginx on httpPort */
   publish: string[] | null;
   httpPort: number;
+  /** ping/curl through the tunnel; null = off */
+  keepalive: { method: "ping" | "curl"; target: string; every?: number; fails?: number } | null;
   session: SessionInfo;
 }
 
@@ -565,7 +567,18 @@ function openProfileDialog(p: ProfileView | null): void {
   if (!p?.publish) $("#port-add").click();
   usedHosts = [];
   void loadUsedPorts(p);
+  f.kaMethod.value = p?.keepalive?.method ?? "";
+  f.kaTarget.value = p?.keepalive?.target ?? "";
+  followKeepalive();
   dlg.showModal();
+}
+
+/** the target box follows the method: what it takes, or disabled when off */
+function followKeepalive(): void {
+  const f = form.elements as unknown as Record<string, HTMLInputElement>;
+  const m = f.kaMethod.value;
+  f.kaTarget.disabled = !m;
+  f.kaTarget.placeholder = m === "ping" ? "host or IP inside the VPN, e.g. 10.0.0.1" : m === "curl" ? "http(s)://host[:port][/path] inside the VPN" : "off";
 }
 
 // ------------------------------------------------------------------ ports
@@ -813,6 +826,11 @@ form.addEventListener("submit", (e) => {
   body.manualOtp = f.manualOtp.checked;
   // the lines as typed (the server checks them again); none = nothing published
   body.publish = [...portList.querySelectorAll("input")].map((i) => i.value.trim()).filter(Boolean);
+  // off sends null (removes it); every/fails set by hand in the .json are kept
+  const ka = editing?.keepalive;
+  body.keepalive = f.kaMethod.value
+    ? { method: f.kaMethod.value, target: f.kaTarget.value.trim(), ...(ka?.every ? { every: ka.every } : {}), ...(ka?.fails ? { fails: ka.fails } : {}) }
+    : null;
   const req = editing ? api<ProfileView>("PUT", `/api/profiles/${editing.id}`, body) : createConnector(body);
   req
     .then((p) => {
@@ -825,6 +843,7 @@ form.addEventListener("submit", (e) => {
     .catch((err: Error) => toast(err.message));
 });
 $<HTMLSelectElement>("#profile-form select[name=type]").addEventListener("change", followType);
+$<HTMLSelectElement>("#profile-form select[name=kaMethod]").addEventListener("change", followKeepalive);
 for (const n of ["hasCreds", "hasOtp"]) $<HTMLInputElement>(`#profile-form input[name=${n}]`).addEventListener("change", followSections);
 $("#vpn-new").addEventListener("click", () => openProfileDialog(null));
 
