@@ -11,6 +11,17 @@ export const STATIC_DIR = path.resolve(process.env.STATIC_DIR ?? path.join(here,
 /** CLI used for `exec`, `ps`, `build` (docker or podman). */
 export const DOCKER_BIN = process.env.DOCKER_BIN ?? "docker";
 /** Command prefix for compose, e.g. "docker compose" or "podman-compose". */
+/**
+ * RUNNER: what runs the connectors, docker (default, also when empty) or podman. With
+ * podman every bind mount in the generated services/docker-compose.yml gets ",z"
+ * (SELinux shared label), so it never has to be added by hand.
+ */
+export const RUNNER = ((v) => {
+  if (v === "" || v === "docker") return "docker";
+  if (v === "podman") return "podman";
+  console.warn(`RUNNER="${v}" ignored: docker or podman; using docker`);
+  return "docker";
+})((process.env.RUNNER ?? "").trim().toLowerCase());
 export const COMPOSE_CMD = (process.env.COMPOSE_CMD ?? `${DOCKER_BIN} compose`).split(/\s+/).filter(Boolean);
 /** "auto" = generate once, persist in DATA_DIR/token, print the login link on start. */
 export const TOKEN_SETTING = process.env.TOKEN ?? "auto";

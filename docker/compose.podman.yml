@@ -5,5 +5,8 @@
 # XDG_RUNTIME_DIR is /run/user/<uid> in a normal login session.
 services:
   mulvcm:
+    environment:
+      # the generated connector compose gets :z on its bind mounts
+      RUNNER: podman
     volumes:
       - ${XDG_RUNTIME_DIR}/podman/podman.sock:/var/run/docker.sock

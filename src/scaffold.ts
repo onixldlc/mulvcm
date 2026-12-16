@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
-import { AGENT_NETWORK, AGENT_PORT, MULVCM_IMAGE, PROXY_TUN, NODE_TERMINAL_IMAGE, TERMINALS, WEB_TERMINAL_CONTAINER, WEB_TERMINAL_IMAGE, WEB_TERMINAL_PORT } from "./config.js";
+import { AGENT_NETWORK, AGENT_PORT, MULVCM_IMAGE, RUNNER, PROXY_TUN, NODE_TERMINAL_IMAGE, TERMINALS, WEB_TERMINAL_CONTAINER, WEB_TERMINAL_IMAGE, WEB_TERMINAL_PORT } from "./config.js";
 import { CERTS_DIR, CONNECTOR_DIR, CREDS_DIR, NGINX_CPORT, SOCKS_CPORT, TERMINAL_CPORT, connRel, hasLegacyPorts, hostPortFor, listConns, migrateEnvCreds, newAgentToken, readConnSync, slugOf, tidy, writeConn, type ConnFile } from "./connfile.js";
 import { mkdirOwned, remove as removeFile, resolveSafe, writeText } from "./files.js";
 import type { Profile, ProfileStore, VpnType } from "./store.js";
@@ -350,6 +350,9 @@ function defaultNginxLine(rel?: string): string {
   return `127.0.0.1:${freePort(heldByOthers(rel), HTTP_PORT_BASE)}:${NGINX_CPORT}`;
 }
 
+/** read-only bind mount options; podman gets the SELinux shared label (z) too */
+const RO = RUNNER === "podman" ? "ro,z" : "ro";
+
 function serviceBlock(c: Conn): string {
   // An OTP connection without a secret cannot log in unattended, so a restart policy
   // would only spin the container against a server asking for a code nobody is typing.
@@ -375,23 +378,23 @@ function serviceBlock(c: Conn): string {
     devices: ["/dev/net/tun:/dev/net/tun"]
     volumes:
       # the connection: settings, credentials and the agent's token (MulVCM writes it)
-      - ./${CREDS_DIR}/${c.name}.json:${CONN_MOUNT}:ro
+      - ./${CREDS_DIR}/${c.name}.json:${CONN_MOUNT}:${RO}
       # nginx's certificate, the same for every connector (MulVCM renews it)
-      - ./${CERTS_DIR}:${CERT_MOUNT}:ro
+      - ./${CERTS_DIR}:${CERT_MOUNT}:${RO}
       # your own nginx config; MulVCM never writes in here
-      - ./${CONNECTOR_DIR}/${c.name}/nginx:/etc/nginx/conf.d:ro${
+      - ./${CONNECTOR_DIR}/${c.name}/nginx:/etc/nginx/conf.d:${RO}${
         c.type === "openvpn"
           ? `
       # the .ovpn you were handed (conf/connect.ovpn)
-      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:${RO}`
           : c.type === "wireguard"
             ? `
       # the wg .conf you were handed (conf/connect.conf)
-      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:${RO}`
             : c.type === "ipsec"
               ? `
       # the swanctl.conf you were handed (conf/swanctl.conf)
-      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:${RO}`
               : ""
       }${sysctls.length ? `\n    sysctls:\n${sysctls.map((x) => `      - ${x}`).join("\n")}` : ""}
 ${

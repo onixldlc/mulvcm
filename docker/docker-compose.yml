@@ -33,6 +33,9 @@ services:
       # HOST_WORKSPACE: /abs/host/path/to/services
       # extra names for the connectors' nginx certificate (comma separated, wildcards ok)
       # CERT_HOSTS: "*.vcm.example.com"
+      # docker (default when empty) or podman; podman adds ":z" to every bind mount of
+      # the generated services/docker-compose.yml
+      # RUNNER: podman
     volumes:
       - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./services:/services

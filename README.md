@@ -767,6 +767,7 @@ on for connections with no OTP and off for the rest. The tab title counts waitin
 | `DOCKER_BIN` | `docker` | CLI used for `exec`, `ps`, `inspect`, `build` |
 | `COMPOSE_CMD` | `$DOCKER_BIN compose` | e.g. `podman-compose` |
 | `CERT_HOSTS` | — | extra names for the connectors' nginx certificate, comma separated (`*.vcm.example.com`, IPs); `localhost`, `mulvcm`, `127.0.0.1` are always in |
+| `RUNNER` | `docker` | `docker` or `podman` (empty = docker); `podman` adds `:z` (`:ro,z`) to every bind mount in the generated `services/docker-compose.yml`; `compose.podman.yml` sets it |
 | `MULVCM_IMAGE` | `ghcr.io/onixldlc/mulvcm:latest` | MulVCM's own image; connector builds copy the agent out of it (`localhost/mulvcm:dev` in compose.dev.yml — fully qualified, so podman does not ask which registry) |
 | `DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION` | off | see [Isolation](#isolation) |
 | `DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS` | off | see [Terminals](#terminals-dangerous-off-by-default) |
