@@ -4,6 +4,14 @@ set -eu
 WS="${WORKSPACE:-/services}"
 # connector/<name>/ holds a Dockerfile + mulvcm-agent, creds/<name>.json the connection
 mkdir -p "$DATA_DIR" "$WS/connector" "$WS/creds"
+# Files MulVCM writes take the owner of their folder, so these two belong to whoever
+# owns ./services, not to root (rootful Docker); an older start may have left them root's
+WS_OWNER="$(stat -c '%u:%g' "$WS")"
+for d in "$WS/connector" "$WS/creds"; do
+  if [ "$(stat -c '%u' "$d")" = 0 ] && [ "$WS_OWNER" != "0:0" ]; then
+    chown "$WS_OWNER" "$d"
+  fi
+done
 
 if ! docker version >/dev/null 2>&1; then
   echo "mulvcm: WARNING: '${DOCKER_BIN:-docker}' cannot reach the engine socket (/var/run/docker.sock)." >&2
