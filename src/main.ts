@@ -11,7 +11,7 @@ import { JobManager } from "./jobs.js";
 import { composeDockerHost, prepareCompose } from "./podman.js";
 import * as sidecars from "./sidecars.js";
 import { effective, syncConnectors } from "./connectors.js";
-import { listConns, migrateEnvCreds, readConnSync, slugOf } from "./connfile.js";
+import { NGINX_CPORT, TERMINAL_CPORT, hostPortFor, listConns, migrateEnvCreds, readConnSync, slugOf } from "./connfile.js";
 import { applyModules, configFileOf, createConnector, hasOvpnConfig, hasWgConfig, migrateAllLegacyConf, regenerateCompose, removeConnector, updateConnector, type ConnectorInput } from "./scaffold.js";
 import { renewCert } from "./certs.js";
 import { usedPorts } from "./ports.js";
@@ -89,7 +89,8 @@ function profileView(id: string) {
   // the user's own port lines (null = MulVCM picks nginx's) and the port it would pick
   const conn = eff.connFile ? readConnSync(eff.connFile) : null;
   const publish = conn?.ports.publish ?? null;
-  const httpPort = conn?.ports.http ?? 0;
+  // nginx's host port (the :443 line), what the dialog's first row starts from
+  const httpPort = conn ? hostPortFor(conn, NGINX_CPORT) : 0;
   const keepalive = conn?.keepalive ?? null;
   return { ...publicProfile(eff), ovpnConfig, wgConfig, ipsecConfig, configFile, hasOtpSecret, publish, httpPort, keepalive, session: vpn.info(id) };
 }
@@ -175,7 +176,7 @@ r.on("DELETE", "/api/profiles/:id", async ({ params }) => {
 r.on("POST", "/api/connectors", async ({ req }) => {
   const body = await readJson<ConnectorInput>(req);
   const made = await createConnector(store, body);
-  vpn.announce(made.profileId, `created ${made.type} connection ${made.label} (container ${made.container}${made.socksPort ? `, SOCKS5 :${made.socksPort}` : ""}, ${made.publish ? `ports ${made.publish.join(" ") || "none"}` : `nginx :${made.httpPort}`}):\n  ${made.files.join("\n  ")}`);
+  vpn.announce(made.profileId, `created ${made.type} connection ${made.label} (container ${made.container}, ports ${made.publish.join(" ") || "none"}):\n  ${made.files.join("\n  ")}`);
   return { ...made, profile: profileView(made.profileId) };
 });
 
@@ -191,8 +192,8 @@ r.on("GET", "/api/modules", () => ({ terminals: TERMINALS, webTerminal: TERMINAL
 r.on("GET", "/api/terminals", () => {
   if (!TERMINALS) throw new HttpError(404, "node-terminal is off (DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS)");
   return listConns()
-    .filter(({ conn }) => conn.terminal && conn.ports.terminal)
-    .map(({ slug, conn }) => ({ name: conn.name, slug, container: conn.container, address: `localhost:${conn.ports.terminal}`, token: conn.terminal!.token }));
+    .filter(({ conn }) => conn.terminal && hostPortFor(conn, TERMINAL_CPORT))
+    .map(({ slug, conn }) => ({ name: conn.name, slug, container: conn.container, address: `localhost:${hostPortFor(conn, TERMINAL_CPORT)}`, token: conn.terminal!.token }));
 });
 r.on("GET", "/api/engine", ({ url }) => engineStatus(url.searchParams.get("force") === "1"));
 

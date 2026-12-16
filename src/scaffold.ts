@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import { AGENT_NETWORK, AGENT_PORT, MULVCM_IMAGE, PROXY_TUN, NODE_TERMINAL_IMAGE, TERMINALS, WEB_TERMINAL_CONTAINER, WEB_TERMINAL_IMAGE, WEB_TERMINAL_PORT } from "./config.js";
-import { CERTS_DIR, CONNECTOR_DIR, CREDS_DIR, connRel, listConns, migrateEnvCreds, newAgentToken, readConnSync, slugOf, tidy, writeConn, type ConnFile } from "./connfile.js";
+import { CERTS_DIR, CONNECTOR_DIR, CREDS_DIR, NGINX_CPORT, SOCKS_CPORT, TERMINAL_CPORT, connRel, hasLegacyPorts, hostPortFor, listConns, migrateEnvCreds, newAgentToken, readConnSync, slugOf, tidy, writeConn, type ConnFile } from "./connfile.js";
 import { mkdirOwned, remove as removeFile, resolveSafe, writeText } from "./files.js";
 import type { Profile, ProfileStore, VpnType } from "./store.js";
 import { HttpError } from "./util.js";
 import { CERT_FILE, renewCert } from "./certs.js";
-import { checkPublish, clashes, heldByOthers, usedPorts } from "./ports.js";
+import { checkPublish, clashes, heldByOthers, hostPortsOf, parseMapping, usedPorts } from "./ports.js";
 import { checkKeepalive } from "./keepalive.js";
 
 /**
@@ -91,10 +91,8 @@ export interface ConnectorResult {
   container: string;
   dir: string;
   connFile: string;
-  socksPort: number;
-  httpPort: number;
-  /** the user's own port lines, when the connection has them */
-  publish?: string[];
+  /** every published port, compose lines */
+  publish: string[];
   files: string[];
   profileId: string;
 }
@@ -301,12 +299,10 @@ interface Conn {
   name: string;
   type: VpnType;
   container: string;
-  socksPort: number;
-  httpPort: number;
-  /** the user's own port lines; replaces the httpPort mapping when set */
-  publish?: string[];
-  /** 0 = no node-terminal */
-  terminalPort: number;
+  /** ports.publish: every host port, compose lines */
+  publish: string[];
+  /** node-terminal runs in it (its :7022 line is in publish) */
+  terminal: boolean;
   hasOtp: boolean;
   /** codes come from otp.secret, so it can log in unattended */
   otpSecret: boolean;
@@ -318,13 +314,37 @@ function connections(): Conn[] {
     name: slug,
     type: conn.type,
     container: conn.container || defaultContainer(slug),
-    socksPort: PROXY_TUN ? conn.ports.socks ?? 0 : 0,
-    httpPort: conn.ports.http,
     publish: conn.ports.publish,
-    terminalPort: TERMINALS && conn.terminal ? conn.ports.terminal ?? 0 : 0,
+    terminal: TERMINALS && !!conn.terminal && hostPortFor(conn, TERMINAL_CPORT) > 0,
     hasOtp: conn.otp.enabled,
     otpSecret: !!conn.otp.secret,
   }));
+}
+
+/** What a line reaches, by its container port, for the compose file's comments. */
+function portNote(line: string): string {
+  const m = parseMapping(line);
+  if (!m) return "";
+  if (m.container === NGINX_CPORT) return "   # nginx (https), same netns as the tunnel";
+  if (m.container === TERMINAL_CPORT && TERMINALS) return "   # node-terminal: shells inside this VPN";
+  if (m.container === SOCKS_CPORT && PROXY_TUN) return "   # microsocks: SOCKS5 into this VPN";
+  return "";
+}
+
+/**
+ * The lines the switched-on modules need, added when missing: node-terminal
+ * (127.0.0.1:<free from 17022>:7022) and microsocks (0.0.0.0:<free from 12080>:1080).
+ * rel = the connection itself, left out of the ports others hold.
+ */
+function ensureModulePorts(c: ConnFile, rel?: string): void {
+  const held = () => [...heldByOthers(rel), ...hostPortsOf(c).map((p) => p.port)];
+  if (TERMINALS && !hostPortFor(c, TERMINAL_CPORT)) c.ports.publish.push(`127.0.0.1:${freePort(held(), TERMINAL_PORT_BASE)}:${TERMINAL_CPORT}`);
+  if (PROXY_TUN && !hostPortFor(c, SOCKS_CPORT)) c.ports.publish.push(`0.0.0.0:${freePort(held(), SOCKS_PORT_BASE)}:${SOCKS_CPORT}`);
+}
+
+/** nginx on 127.0.0.1:<first free from 18080>, the line a new connection starts with. */
+function defaultNginxLine(rel?: string): string {
+  return `127.0.0.1:${freePort(heldByOthers(rel), HTTP_PORT_BASE)}:${NGINX_CPORT}`;
 }
 
 function serviceBlock(c: Conn): string {
@@ -339,7 +359,7 @@ function serviceBlock(c: Conn): string {
     // rootless podman maps a few groups into the container, and a range reaching past
     // them ("0 2147483647") makes the kernel refuse the write (EINVAL), so crun cannot
     // start the container at all
-    ...(c.terminalPort ? ["net.ipv4.ping_group_range=1000 1000"] : []),
+    ...(c.terminal ? ["net.ipv4.ping_group_range=1000 1000"] : []),
   ];
   const block = `  ${c.name}:
     build:
@@ -375,36 +395,16 @@ ${
       PROXY_TUN
         ? `    # DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION: one network for every
     # connector and MulVCM, which talks to the agent (:${AGENT_PORT}) over it
-    networks: [${AGENT_NETWORK}]
-    ports:
-      - "${c.socksPort}:1080"   # SOCKS5 into this VPN${c.publish ? "" : `
-      - "${c.httpPort}:443"     # nginx (https), same netns as the tunnel`}`
+    networks: [${AGENT_NETWORK}]`
         : `    # a network of its own: no other connector can reach this one
-    networks: [${isolatedNet(c.name)}]
-    ports:${
-            c.publish
-              ? ""
-              : `
-      # nginx (https), same netns as the tunnel; this machine only, so no other
-      # connector reaches it through a host address
-      - "127.0.0.1:${c.httpPort}:443"`
-          }`
-    }${
-      c.publish?.length
-        ? `
-      # the connection's own list (ports.publish in its .json; nginx listens on 443)${c.publish.map((p) => `
-      - "${p}"`).join("")}`
-        : ""
-    }${
-        c.terminalPort
-          ? `
-      # DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS: shells inside this VPN; this machine only
-      - "127.0.0.1:${c.terminalPort}:${TERMINAL_PORT}"`
-          : ""
-      }
+    networks: [${isolatedNet(c.name)}]`
+    }
+    # ports.publish in creds/${c.name}.json — the one list of everything published
+    ports:${c.publish.map((p) => `
+      - "${p}"${portNote(p)}`).join("")}
     restart: ${restart}
 `;
-  // an empty ports.publish (and no terminal) leaves "ports:" with nothing under it: null
+  // an empty ports.publish leaves "ports:" with nothing under it: null
   return block.replace(/\n    ports:\n(?! {6})/, "\n    ports: []\n");
 }
 
@@ -496,21 +496,6 @@ export async function regenerateCompose(): Promise<string> {
   await migrateEnvCreds();
   await migrateAllLegacyConf();
   const conns = connections();
-  // a connection written before ports were tracked still gets a stable slot here
-  for (const [field, base] of [
-    ...(PROXY_TUN ? [["socksPort", SOCKS_PORT_BASE]] : []),
-    ["httpPort", HTTP_PORT_BASE],
-  ] as [keyof Pick<Conn, "socksPort" | "httpPort">, number][]) {
-    // own port lists hold host ports too
-    const used = new Set([...conns.map((c) => c[field]), ...heldByOthers()].filter(Boolean));
-    let next = base;
-    for (const c of conns) {
-      if (c[field] || (field === "httpPort" && c.publish)) continue;
-      while (used.has(next)) next++;
-      c[field] = next;
-      used.add(next);
-    }
-  }
   const body =
     (conns.length ? conns.map(serviceBlock).join("\n") : "  # no connections yet — create one in MulVCM → VPNs\n") +
     (TERMINALS ? `\n${WEB_TERMINAL_SERVICE}` : "");
@@ -783,25 +768,20 @@ export async function createConnector(store: ProfileStore, input: ConnectorInput
   if (clash) throw new HttpError(409, `${clash.rel} already describes "${name}" — names are case-insensitive`);
   if (await fs.stat(resolveSafe(dir)).catch(() => null)) throw new HttpError(409, `${dir} already exists`);
 
-  const publish = Array.isArray(input.publish) ? await checkPublish(input.publish) : undefined;
+  const publish = Array.isArray(input.publish) ? await checkPublish(input.publish) : [defaultNginxLine()];
   const keepalive = checkKeepalive(input.keepalive);
   const conn: ConnFile = {
     name: label,
     type,
     container,
-    ports: {
-      ...(PROXY_TUN ? { socks: freePort(existing.map((c) => c.conn.ports.socks ?? 0), SOCKS_PORT_BASE) } : {}),
-      // MulVCM's port only without a list of the user's own
-      http: publish ? 0 : freePort(heldByOthers(), HTTP_PORT_BASE),
-      ...(TERMINALS ? { terminal: freePort(existing.map((c) => c.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE) } : {}),
-      ...(publish ? { publish } : {}),
-    },
+    ports: { publish },
     auth: { user: String(input.user ?? "").trim(), password: String(input.password ?? "") },
     otp: { enabled: input.hasOtp !== false, secret: otpSecret, manual: input.manualOtp !== false },
     openconnect: { server: String(input.server ?? "").trim(), protocol: String(input.protocol ?? "").trim() || "anyconnect" },
     agent: { token: newAgentToken() },
     ...(keepalive ? { keepalive } : {}),
   };
+  ensureModulePorts(conn);
   const files = await writeTemplates(name, container, type);
   const saved = await writeConn(connFile, conn);
   files.push(...(await writeConfig(name, type, input)));
@@ -815,7 +795,7 @@ export async function createConnector(store: ProfileStore, input: ConnectorInput
   const profile = linked ?? store.create({ name: label, type, container, connFile, autoRestart, manualOtp: input.manualOtp !== false });
   if (linked) store.update(linked.id, { autoRestart });
 
-  return { name, label, type, container, dir, connFile, socksPort: saved.ports.socks ?? 0, httpPort: saved.ports.http, publish: saved.ports.publish, files, profileId: profile.id };
+  return { name, label, type, container, dir, connFile, publish: saved.ports.publish, files, profileId: profile.id };
 }
 
 /**
@@ -861,26 +841,10 @@ export async function updateConnector(profile: Profile, input: ConnectorInput): 
     else delete c.keepalive;
   }
   // checked first: a taken port rejects the whole edit before anything is written
-  if (input.publish === null && c.ports.publish) {
-    // back to MulVCM's port: a free one, picked now
-    delete c.ports.publish;
-    const used = await usedPorts(connFile);
-    const slots = heldByOthers(connFile);
-    const busy = (port: number) => slots.includes(port) || used.some((u) => clashes({ ip: "127.0.0.1", port, proto: "tcp" }, u));
-    if (!c.ports.http || busy(c.ports.http)) {
-      let port = HTTP_PORT_BASE;
-      while (busy(port)) port++;
-      c.ports.http = port;
-    }
-  } else if (Array.isArray(input.publish)) {
-    c.ports.publish = await checkPublish(input.publish, connFile);
-    c.ports.http = 0; // the list replaces it
-  }
-  // connections written before ports were tracked get one now, so compose can publish it
-  const others = listConns().filter((x) => x.rel !== connFile);
-  if (PROXY_TUN && !c.ports.socks) c.ports.socks = freePort(others.map((x) => x.conn.ports.socks ?? 0), SOCKS_PORT_BASE);
-  if (!c.ports.http && !c.ports.publish) c.ports.http = freePort(heldByOthers(connFile), HTTP_PORT_BASE);
-  if (TERMINALS && !c.ports.terminal) c.ports.terminal = freePort(others.map((x) => x.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE);
+  if (input.publish === null) c.ports.publish = [defaultNginxLine(connFile)];
+  else if (Array.isArray(input.publish)) c.ports.publish = await checkPublish(input.publish, connFile);
+  // a switched-on module's line, when the list lacks it
+  ensureModulePorts(c, connFile);
 
   await writeConn(connFile, c);
   const files = await writeTemplates(name, c.container, type);
@@ -899,23 +863,18 @@ export async function updateConnector(profile: Profile, input: ConnectorInput): 
 export async function applyModules(): Promise<string[]> {
   const changed: string[] = [];
   for (const { slug, rel, conn } of listConns()) {
-    const on = !!conn.terminal && !!conn.ports.terminal;
-    const termOk = on === TERMINALS && !(on && conn.terminal?.allowOrigin !== tidy(conn).terminal?.allowOrigin);
+    const term = hostPortFor(conn, TERMINAL_CPORT) > 0;
+    const socks = hostPortFor(conn, SOCKS_CPORT) > 0;
+    const termOk = TERMINALS ? !!conn.terminal && term && conn.terminal?.allowOrigin === tidy(conn).terminal?.allowOrigin : !conn.terminal && !term;
     // a file from before isolation has a socks port but no proxyTun: it is reshaped too
-    const proxyOk = !!conn.proxyTun === PROXY_TUN && PROXY_TUN === !!conn.ports.socks;
-    if (termOk && proxyOk) {
+    const proxyOk = PROXY_TUN ? !!conn.proxyTun && socks : !conn.proxyTun && !socks;
+    // a file with the old http / socks / terminal numbers is rewritten as one list
+    if (termOk && proxyOk && !hasLegacyPorts(rel)) {
       // templates follow MulVCM's version (and a stock nginx default.conf with them)
       await writeTemplates(slug, conn.container || defaultContainer(slug), conn.type);
       continue;
     }
-    if (PROXY_TUN && !conn.ports.socks) {
-      const others = listConns().filter((x) => x.rel !== rel);
-      conn.ports.socks = freePort(others.map((x) => x.conn.ports.socks ?? 0), SOCKS_PORT_BASE);
-    }
-    if (TERMINALS && !conn.ports.terminal) {
-      const others = listConns().filter((x) => x.rel !== rel);
-      conn.ports.terminal = freePort(others.map((x) => x.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE);
-    }
+    ensureModulePorts(conn, rel);
     await writeConn(rel, conn);
     await writeTemplates(slug, conn.container || defaultContainer(slug), conn.type);
     changed.push(slug);

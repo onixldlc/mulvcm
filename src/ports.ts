@@ -49,19 +49,13 @@ export function clashes(a: { ip: string; port: number; proto: string }, b: { ip:
   return a.port === b.port && a.proto === b.proto && (a.ip === b.ip || any(a.ip) || any(b.ip));
 }
 
-/** What a connection publishes on the host, as compose will write it. */
+/** What a connection publishes on the host: its ports.publish lines, as compose writes them. */
 export function hostPortsOf(conn: ConnFile): { ip: string; port: number; proto: "tcp" | "udp" }[] {
   const out: { ip: string; port: number; proto: "tcp" | "udp" }[] = [];
-  if (conn.ports.publish) {
-    for (const e of conn.ports.publish) {
-      const m = parseMapping(e);
-      if (m) out.push({ ip: m.ip, port: m.host, proto: m.proto });
-    }
-  } else if (conn.ports.http) {
-    out.push({ ip: PROXY_TUN ? "0.0.0.0" : "127.0.0.1", port: conn.ports.http, proto: "tcp" });
+  for (const e of conn.ports.publish) {
+    const m = parseMapping(e);
+    if (m) out.push({ ip: m.ip, port: m.host, proto: m.proto });
   }
-  if (PROXY_TUN && conn.ports.socks) out.push({ ip: "0.0.0.0", port: conn.ports.socks, proto: "tcp" });
-  if (TERMINALS && conn.ports.terminal) out.push({ ip: "127.0.0.1", port: conn.ports.terminal, proto: "tcp" });
   return out;
 }
 

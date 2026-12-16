@@ -18,13 +18,13 @@ export interface ConnFile {
   type: VpnType;
   container: string;
   /**
-   * host ports nginx (:443) is published on; socks (microsocks, container :1080) only
-   * with DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION, terminal (container :7022,
-   * on 127.0.0.1) only with DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS. publish, when
-   * set, replaces http with the user's own compose lines
-   * ("[ip:]hostPort:containerPort[/proto]"); the file then has no http at all.
+   * Every host port the container publishes, as compose lines
+   * ("[ip:]hostPort:containerPort[/proto]") — one list, nothing else: nginx is a line to
+   * :443, node-terminal (DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS) a line to :7022,
+   * microsocks (DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION) a line to :1080.
+   * Older files had http / socks / terminal numbers; they are read into lines.
    */
-  ports: { socks?: number; http: number; terminal?: number; publish?: string[] };
+  ports: { publish: string[] };
   /** only when credential input is on; wireguard hooks see them as $VPN_USER / $VPN_PASSWORD */
   auth?: { user: string; password: string };
   otp: {
@@ -60,6 +60,54 @@ export const CREDS_DIR = "creds";
 /** certs/: the one self-signed certificate every connector's nginx serves (certs.ts) */
 export const CERTS_DIR = "certs";
 
+/** container ports the modules publish */
+export const NGINX_CPORT = 443;
+export const TERMINAL_CPORT = 7022;
+export const SOCKS_CPORT = 1080;
+
+const LINE_RE = /^(?:(.+):)?(\d{1,5}):(\d{1,5})(?:\/(tcp|udp))?$/;
+
+/** The host port of the first line publishing container port cport (tcp); 0 = none. */
+export function hostPortFor(c: ConnFile, cport: number): number {
+  for (const line of c.ports.publish) {
+    const m = LINE_RE.exec(line.trim());
+    if (m && Number(m[3]) === cport && (m[4] ?? "tcp") === "tcp") return Number(m[2]);
+  }
+  return 0;
+}
+
+/** Without the lines that publish container port cport. */
+export function withoutCport(list: string[], cport: number): string[] {
+  return list.filter((line) => {
+    const m = LINE_RE.exec(line.trim());
+    return !(m && Number(m[3]) === cport);
+  });
+}
+
+/** Older files: ports.http / socks / terminal numbers, read into publish lines. */
+function portsFrom(raw: unknown): { publish: string[] } {
+  const p = (raw ?? {}) as { publish?: unknown; http?: unknown; socks?: unknown; terminal?: unknown };
+  const list = Array.isArray(p.publish) ? p.publish.map(String) : [];
+  const has = (cport: number) => hostPortFor({ ports: { publish: list } } as ConnFile, cport) > 0;
+  const http = Number(p.http) || 0;
+  if (!Array.isArray(p.publish) && http) list.push(`${PROXY_TUN ? "0.0.0.0" : "127.0.0.1"}:${http}:${NGINX_CPORT}`);
+  const socks = Number(p.socks) || 0;
+  if (socks && !has(SOCKS_CPORT)) list.push(`0.0.0.0:${socks}:${SOCKS_CPORT}`);
+  const term = Number(p.terminal) || 0;
+  if (term && !has(TERMINAL_CPORT)) list.push(`127.0.0.1:${term}:${TERMINAL_CPORT}`);
+  return { publish: list };
+}
+
+/** true when the file on disk still has the old http / socks / terminal keys. */
+export function hasLegacyPorts(rel: string): boolean {
+  try {
+    const p = JSON.parse(fsSync.readFileSync(resolveSafe(rel), "utf8"))?.ports ?? {};
+    return "http" in p || "socks" in p || "terminal" in p;
+  } catch {
+    return false;
+  }
+}
+
 export function connRel(slug: string): string {
   return `${CREDS_DIR}/${slug}.json`;
 }
@@ -92,12 +140,7 @@ export function readConnSync(rel: string): ConnFile | null {
     name: String(c.name ?? slugOf(rel)),
     type: vpnType(c.type),
     container: String(c.container ?? ""),
-    ports: {
-      socks: Number(c.ports?.socks) || 0,
-      http: Number(c.ports?.http) || 0,
-      terminal: Number(c.ports?.terminal) || 0,
-      ...(Array.isArray(c.ports?.publish) ? { publish: c.ports.publish.map(String) } : {}),
-    },
+    ports: portsFrom(c.ports),
     otp: { ...c.otp, enabled: c.otp?.enabled !== false },
     agent: { token: String(c.agent?.token ?? "") },
   } as ConnFile;
@@ -109,12 +152,11 @@ export function tidy(c: ConnFile): ConnFile {
     name: c.name,
     type: c.type,
     container: c.container,
+    // a module that is off takes its line with it
     ports: {
-      ...(PROXY_TUN && c.ports.socks ? { socks: c.ports.socks } : {}),
-      // MulVCM's port only when the connection has no list of its own
-      ...(c.ports.http && !c.ports.publish ? { http: c.ports.http } : {}),
-      ...(TERMINALS && c.ports.terminal ? { terminal: c.ports.terminal } : {}),
-      ...(c.ports.publish ? { publish: c.ports.publish } : {}),
+      publish: [c.ports.publish]
+        .map((l) => (PROXY_TUN ? l : withoutCport(l, SOCKS_CPORT)))
+        .map((l) => (TERMINALS ? l : withoutCport(l, TERMINAL_CPORT)))[0],
     },
     ...(c.auth && (c.auth.user || c.auth.password) ? { auth: c.auth } : {}),
     otp: {
@@ -191,7 +233,7 @@ export function connFromEnv(env: Record<string, string>, slug: string): ConnFile
     name: env.OC_NAME || slug,
     type,
     container: env.OC_CONTAINER || `VPN-${env.OC_NAME || slug}`,
-    ports: { socks: Number(env.OC_SOCKS_PORT) || 0, http: Number(env.OC_HTTP_PORT) || 0 },
+    ports: portsFrom({ socks: Number(env.OC_SOCKS_PORT) || 0, http: Number(env.OC_HTTP_PORT) || 0 }),
     auth: { user: env.OC_USER ?? "", password: env.OC_PASSWORD ?? "" },
     otp: { enabled: env.OC_HAS_OTP !== "0", secret: env.OC_OTP_SECRET ?? "", manual: env.OVPN_OTP_MANUAL !== "0" },
     openconnect: {

@@ -188,7 +188,7 @@ openconnect or openvpn settings, and switching the type drops the old section:
   "name": "Corp-VPN",
   "type": "openconnect",
   "container": "VPN-Corp-VPN",
-  "ports": { "http": 18081 },
+  "ports": { "publish": ["127.0.0.1:18081:443", "127.0.0.1:17022:7022"] },
   "auth": { "user": "alice", "password": "…" },
   "otp": { "enabled": true, "secret": "JBSWY3DPEHPK3PXP" },
   "openconnect": {
@@ -210,8 +210,7 @@ openconnect or openvpn settings, and switching the type drops the old section:
 | `ipsec` | `{ "config": "" }` — empty config = `conf/swanctl.conf` |
 | `verbose` | client debug output (`-v`) in the session log |
 | `agent.token` | bearer token for the agent's API; generated, keep it secret |
-| `ports.http` | host port MulVCM picked for nginx (published on `127.0.0.1`, container `443`); absent when `ports.publish` is set |
-| `ports.publish` | the host ports, as compose lines (below); replaces `ports.http` |
+| `ports.publish` | every host port the container publishes, as compose lines (below) — nginx (`:443`), node-terminal (`:7022`), microsocks (`:1080`) and your own; there are no other port keys |
 | `keepalive` | `{ "method": "ping"\|"curl", "target": "…", "every": 30, "fails": 3 }` — see [Keep alive](#keep-alive) |
 
 It is re-read at every Start and sent to the agent with every connect, so changing it
@@ -222,8 +221,10 @@ needs no restart of MulVCM or of the container. **Trust & pin** writes
 (`[ip:]host:container[/tcp|udp]`, e.g. `0.0.0.0:8443:443` or `127.0.0.1:2222:22`; nginx
 listens on `443`), saved as `ports.publish`. A new connection starts with one line,
 `127.0.0.1:<first free from 18080>:443`, so a different port is just an edit of that
-number; one made before the list (it has `ports.http`) opens with its current port as
-that line, and saving turns it into a list. The list scrolls, pasting several lines fills
+number. Switched-on modules add their own line when it is missing:
+`127.0.0.1:<free from 17022>:7022` for node-terminal, `0.0.0.0:<free from 12080>:1080` for
+microsocks; switching the module off removes it. Files from before the list (with
+`ports.http` / `ports.socks` / `ports.terminal` numbers) are rewritten as lines at start. The list scrolls, pasting several lines fills
 several rows, and an empty list publishes nothing. Only the host side can clash: each row
 shows on its right whether its host port is free; when it is not, a line under it says
 who holds it and offers the five ports either side (free ones clickable). Saving checks
@@ -666,7 +667,8 @@ flipped.
 **node-terminal**, in every connector:
 
 - Each `creds/<name>.json` gets a `terminal` section (its own token, and
-  `allowOrigin` = web-terminal's page) and a `ports.terminal` (from 17022 up).
+  `allowOrigin` = web-terminal's page) and a `127.0.0.1:<from 17022>:7022` line in
+  `ports.publish`.
 - Each connector Dockerfile copies the static binary out of node-terminal's image, adds
   `openssh-client`, `lrzsz` and `less`, and creates a `terminal` user (uid 1000).
 - Each compose service publishes the port on `127.0.0.1` only and sets
