@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { COMPOSE_CMD, DATA_DIR, DOCKER_BIN, HOST, PORT, STATIC_DIR, TOKEN_SETTING, WORKSPACE } from "./config.js";
+import { COMPOSE_CMD, DATA_DIR, DOCKER_BIN, HOST, PORT, PROXY_TUN, PROXY_TUN_VAR, STATIC_DIR, TERMINALS, TOKEN_SETTING, WEB_TERMINAL_URL, WORKSPACE } from "./config.js";
 import * as files from "./files.js";
 import { engineStatus } from "./engine.js";
 import { readJson, Router, sendJson, sse, type Ctx } from "./http.js";
@@ -11,7 +11,11 @@ import { JobManager } from "./jobs.js";
 import { composeDockerHost, prepareCompose } from "./podman.js";
 import * as sidecars from "./sidecars.js";
 import { effective, syncConnectors } from "./connectors.js";
-import { createConnector, hasOvpnConfig, regenerateCompose, removeConnector, updateConnector, type ConnectorInput } from "./scaffold.js";
+import { listConns, migrateEnvCreds, readConnSync, slugOf } from "./connfile.js";
+import { applyModules, configFileOf, createConnector, hasOvpnConfig, hasWgConfig, migrateAllLegacyConf, regenerateCompose, removeConnector, updateConnector, type ConnectorInput } from "./scaffold.js";
+import { renewCert } from "./certs.js";
+import { usedPorts } from "./ports.js";
+import { syncWebTerminal } from "./terminals.js";
 import { ProfileStore, publicProfile, type ProfileInput } from "./store.js";
 import { HttpError, splitArgs } from "./util.js";
 import { VpnManager } from "./vpn.js";
@@ -43,7 +47,29 @@ function authorized(ctx: Ctx): boolean {
 
 const store = new ProfileStore();
 store.load();
+// connections used to be creds/<name>.env (OC_* keys); they are creds/<name>.json now
+for (const m of await migrateEnvCreds()) console.log(`mulvcm: migrated ${m}`);
+// one fresh certificate for every connector's nginx, on every start
+try {
+  await renewCert();
+  console.log("mulvcm: new self-signed certificate for the connectors' nginx (certs/)");
+} catch (e) {
+  console.error(`mulvcm: could not make the nginx certificate (needs openssl): ${(e as Error).message}`);
+}
+// DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS: off unless it is exactly "true" (config.ts)
+if (TERMINALS) {
+  console.warn("mulvcm: !!! DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS is on: every connector runs node-terminal, a shell INSIDE its VPN,");
+  console.warn(`mulvcm: !!! and web-terminal runs at ${WEB_TERMINAL_URL}. Whoever reaches them is inside your VPNs. !!!`);
+}
+const reshaped = await applyModules();
+if (reshaped.length) console.log(`mulvcm: ${reshaped.join(", ")} follow the DANGEROUS_* switches now (rebuilt on next Start)`);
+if (PROXY_TUN) {
+  console.warn(`mulvcm: !!! ${PROXY_TUN_VAR} is on: SOCKS5 into every VPN on host ports, one network for all`);
+  console.warn("mulvcm: !!! connectors: the VPNs are no longer kept apart. !!!");
+}
 syncConnectors(store);
+// configs used to live in connector/<name>/{openvpn,wireguard}/; they now live in conf/
+await migrateAllLegacyConf();
 const vpn = new VpnManager(store);
 const jobs = new JobManager();
 
@@ -51,15 +77,24 @@ function profileView(id: string) {
   const p = store.get(id);
   if (!p) throw new HttpError(404, "profile not found");
   const eff = effective(p);
-  // the dialog needs to know whether a .ovpn is already in place, not what is in it
-  const slug = eff.envFile ? eff.envFile.slice(eff.envFile.lastIndexOf("/") + 1, -4) : "";
+  // the dialog needs to know whether a .ovpn / wg .conf is already in place
+  const slug = eff.connFile ? slugOf(eff.connFile) : "";
   const ovpnConfig = eff.type === "openvpn" && !!slug && hasOvpnConfig(slug);
-  return { ...publicProfile(eff), ovpnConfig, session: vpn.info(id) };
+  const wgConfig = eff.type === "wireguard" && !!slug && hasWgConfig(slug);
+  // like the password: the UI learns that a secret is stored, never the secret
+  const hasOtpSecret = !!eff.connFile && !!readConnSync(eff.connFile)?.otp.secret;
+  // where the dialog loads the config from, so an edit starts from what is there
+  const configFile = slug ? configFileOf(slug, eff.type) : "";
+  // the user's own port lines (null = MulVCM picks nginx's) and the port it would pick
+  const conn = eff.connFile ? readConnSync(eff.connFile) : null;
+  const publish = conn?.ports.publish ?? null;
+  const httpPort = conn?.ports.http ?? 0;
+  return { ...publicProfile(eff), ovpnConfig, wgConfig, configFile, hasOtpSecret, publish, httpPort, session: vpn.info(id) };
 }
 
-/** creds/<name>.env — the file a connection is generated from. */
+/** creds/<name>.json — the file a connection is generated from. */
 function isCreds(p: unknown): boolean {
-  return typeof p === "string" && /^\/?creds\/[^/]+\.env$/.test(p);
+  return typeof p === "string" && /^\/?creds\/[^/]+\.json$/.test(p);
 }
 
 function argList(v: unknown): string[] {
@@ -105,14 +140,21 @@ r.on("GET", "/api/profiles", () => {
 r.on("POST", "/api/profiles", async ({ req }) => profileView(store.create(await readJson<ProfileInput>(req)).id));
 r.on("PUT", "/api/profiles/:id", async ({ req, params }) => {
   const body = await readJson<ProfileInput>(req);
-  // an OTP connection never auto-restarts: openconnect would just hit another code prompt
-  if (typeof body.hasOtp === "boolean") body.autoRestart = body.hasOtp === false;
   const before = store.get(params.id);
   if (!before) throw new HttpError(404, "profile not found");
-  // a connection edited in the VPNs tab owns its files: push the new values into its
-  // .env and regenerate the Dockerfile, start.sh and the compose service from it.
+  // a connection edited in the VPNs tab owns its files: write the new values into its
+  // .json and regenerate the Dockerfile and the compose service from it.
   // The files go first, so a rejected edit (a rename) changes nothing at all.
-  if (before.envFile) await updateConnector(before, body as ConnectorInput);
+  if (before.connFile) {
+    const written = await updateConnector(before, body as ConnectorInput);
+    vpn.announce(params.id, `saved connection — regenerated:\n  ${written.join("\n  ")}`);
+  }
+  // an OTP connection only auto-restarts when its codes come from a stored secret;
+  // otherwise a restart would just hit another code prompt with nobody to answer it
+  if (typeof body.hasOtp === "boolean") {
+    const secret = !!before.connFile && !!readConnSync(before.connFile)?.otp.secret;
+    body.autoRestart = body.hasOtp === false || secret;
+  }
   store.update(params.id, body);
   return profileView(params.id);
 });
@@ -123,18 +165,33 @@ r.on("DELETE", "/api/profiles/:id", async ({ params }) => {
   store.remove(params.id);
   // the connection owns its generated files, so deleting it deletes them as well —
   // otherwise syncConnectors would list it again on the next refresh
-  const removed = p.envFile ? await removeConnector(p) : [await regenerateCompose()];
+  const removed = p.connFile ? await removeConnector(p) : [await regenerateCompose()];
   return { ok: true, removed };
 });
 
-// connectors: scaffold Dockerfile + start.sh + .env + compose service, then link a profile
+// connectors: scaffold Dockerfile + agent + .json + compose service, then link a profile
 r.on("POST", "/api/connectors", async ({ req }) => {
   const body = await readJson<ConnectorInput>(req);
   const made = await createConnector(store, body);
+  vpn.announce(made.profileId, `created ${made.type} connection ${made.label} (container ${made.container}${made.socksPort ? `, SOCKS5 :${made.socksPort}` : ""}, ${made.publish ? `ports ${made.publish.join(" ") || "none"}` : `nginx :${made.httpPort}`}):\n  ${made.files.join("\n  ")}`);
   return { ...made, profile: profileView(made.profileId) };
 });
 
 // container engine: everything below needs the host socket bind-mounted in
+// which DANGEROUS_* modules are on; the page shows the Terminal tab only then
+// host ports in use, for the connection dialog's hints; self = the profile being edited
+r.on("GET", "/api/ports", async ({ url }) => {
+  const p = store.get(url.searchParams.get("self") ?? "");
+  return { used: await usedPorts(p?.connFile || undefined) };
+});
+r.on("GET", "/api/modules", () => ({ terminals: TERMINALS, webTerminal: TERMINALS ? WEB_TERMINAL_URL : null }));
+// node-terminal addresses + tokens for web-terminal's Add Server; nothing when it is off
+r.on("GET", "/api/terminals", () => {
+  if (!TERMINALS) throw new HttpError(404, "node-terminal is off (DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS)");
+  return listConns()
+    .filter(({ conn }) => conn.terminal && conn.ports.terminal)
+    .map(({ slug, conn }) => ({ name: conn.name, slug, container: conn.container, address: `localhost:${conn.ports.terminal}`, token: conn.terminal!.token }));
+});
 r.on("GET", "/api/engine", ({ url }) => engineStatus(url.searchParams.get("force") === "1"));
 
 /** Refuse a docker-driven action up front instead of failing inside the container. */
@@ -159,13 +216,13 @@ r.on("POST", "/api/vpn/:id/restart", async ({ params }) => {
   return profileView(params.id);
 });
 r.on("POST", "/api/vpn/:id/input", async ({ req, params }) => {
-  await needEngine(); // a code is answered with `docker exec … set-otp.sh`
+  await needEngine(); // a code goes to the agent in the container
   const { text } = await readJson<{ text?: string }>(req);
   vpn.session(params.id).send(String(text ?? ""));
   return profileView(params.id);
 });
 r.on("POST", "/api/vpn/:id/cert", async ({ req, params }) => {
-  await needEngine(); // trusting a cert restarts the login in the container
+  await needEngine(); // trusting a cert reconnects through the agent
   const { mode } = await readJson<{ mode?: string }>(req);
   if (mode !== "pin" && mode !== "once" && mode !== "reject") throw new HttpError(400, "mode = pin | once | reject");
   await vpn.session(params.id).trustCert(mode);
@@ -334,8 +391,12 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`mulvcm: workspace=${WORKSPACE} data=${DATA_DIR} docker=${DOCKER_BIN} compose="${COMPOSE_CMD.join(" ")}"`);
   console.log(`mulvcm: open http://localhost:${PORT}/?t=${TOKEN}`);
+  // tunnels that stayed up while MulVCM was away show as connected again
+  vpn.adopt();
   vpn.autoStart();
   void composeDockerHost();
+  // DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS: web-terminal up when on, its container gone when off
+  void syncWebTerminal().catch((e: Error) => console.error(`mulvcm: web-terminal: ${e.message}`));
   // the socket can appear or vanish while we run (engine restart, mount added)
   let last = "";
   setInterval(() => {

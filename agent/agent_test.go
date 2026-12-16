@@ -1,0 +1,456 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Fake clients: shell scripts on PATH that act like openconnect, openvpn, wg, wg-quick,
+// quick-gotp and microsocks just enough for the agent's flows. $FAKE is a scratch dir
+// they record into.
+var fakes = map[string]string{
+	"openconnect": `#!/bin/sh
+case "$*" in
+  *--non-inter*)
+    echo "Server certificate verify failed: signer not found"
+    echo "Add --servercert pin-sha256:AAAA= to your command line"
+    exit 1 ;;
+  *--passwd-on-stdin*)
+    read -r pw; read -r code
+    echo "$pw/$code" > "$FAKE/login"
+    if [ -f "$FAKE/mismatch" ]; then
+      echo "Server SSL certificate didn't match: pin-sha256:NEW=" >&2; exit 1
+    fi
+    echo "POST https://vpn.example/" >&2
+    echo "COOKIE='ck-$code'"
+    exit 0 ;;
+  *--cookie-on-stdin*)
+    read -r ck; echo "$ck" > "$FAKE/cookie_used"
+    echo "Connected as 10.9.8.7, using SSL"
+    trap 'exit 0' INT TERM
+    while :; do sleep 0.1; done ;;
+esac
+exit 2
+`,
+	"openvpn": `#!/bin/sh
+while [ $# -gt 0 ]; do
+  [ "$1" = "--auth-user-pass" ] && cp "$2" "$FAKE/auth_seen"
+  shift
+done
+echo "TUN/TAP device tun7 opened"
+echo "Initialization Sequence Completed"
+sleep 1
+echo "connection reset, exiting"
+exit 1
+`,
+	"wg-quick": `#!/bin/sh
+if [ "$1" = up ]; then echo "OTP_CODE=$OTP_CODE VPN_USER=$VPN_USER" > "$FAKE/wg_env"; touch "$FAKE/wgup"; echo "[#] ip link add wg0 type wireguard"; fi
+if [ "$1" = down ]; then rm -f "$FAKE/wgup"; fi
+exit 0
+`,
+	"wg": `#!/bin/sh
+[ -f "$FAKE/wgup" ] || exit 1
+[ "$3" = latest-handshakes ] && echo "peerkey= 1700000000"
+exit 0
+`,
+	"quick-gotp": `#!/bin/sh
+n=$(cat "$FAKE/gotp_n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$FAKE/gotp_n"
+if [ $n = 1 ]; then echo "111111:1"; else echo "222222:29"; fi
+`,
+	"microsocks": `#!/bin/sh
+echo start >> "$FAKE/socks_starts"
+exit 1
+`,
+}
+
+const token = "test-token"
+
+type harness struct {
+	t     *testing.T
+	fake  string
+	paths Paths
+	s     *Session
+	srv   *httptest.Server
+	log   *LogBuf
+}
+
+func newHarness(t *testing.T, cfg map[string]any) *harness {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	fake := filepath.Join(root, "fake")
+	for _, d := range []string{bin, fake, filepath.Join(root, "conf")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range fakes {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("FAKE", fake)
+	cfg["agent"] = map[string]string{"token": token}
+	b, _ := json.Marshal(cfg)
+	paths := Paths{
+		Config:   filepath.Join(root, "connection.json"),
+		ConfDir:  filepath.Join(root, "conf"),
+		StateDir: filepath.Join(root, "state"),
+	}
+	if err := os.WriteFile(paths.Config, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := NewLogBuf(1<<20, io.Discard)
+	s := NewSession(paths, log)
+	ctx, cancel := context.WithCancel(context.Background())
+	go s.watch(ctx, 200*time.Millisecond)
+	api := &API{s: s, log: log, token: func() string { return token }}
+	srv := httptest.NewServer(api.Handler())
+	h := &harness{t: t, fake: fake, paths: paths, s: s, srv: srv, log: log}
+	t.Cleanup(func() {
+		s.Down()
+		cancel()
+		srv.Close()
+		if t.Failed() {
+			data, _, _, _ := log.From(0)
+			t.Logf("agent log:\n%s", data)
+		}
+	})
+	return h
+}
+
+func (h *harness) call(method, path, body string) (int, Status) {
+	h.t.Helper()
+	req, _ := http.NewRequest(method, h.srv.URL+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var st Status
+	_ = json.NewDecoder(res.Body).Decode(&st)
+	return res.StatusCode, st
+}
+
+func (h *harness) read(name string) string {
+	b, _ := os.ReadFile(filepath.Join(h.fake, name))
+	return strings.TrimSpace(string(b))
+}
+
+func TestAuth(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "wireguard"})
+	res, err := http.Get(h.srv.URL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 401 {
+		t.Fatalf("no token: got %d, want 401", res.StatusCode)
+	}
+	if code, st := h.call("GET", "/status", ""); code != 200 || st.State != StateDown {
+		t.Fatalf("with token: %d %+v", code, st)
+	}
+}
+
+func TestOpenConnectOTPFlow(t *testing.T) {
+	h := newHarness(t, map[string]any{
+		"type":        "openconnect",
+		"auth":        map[string]string{"user": "alice", "password": "pw"},
+		"otp":         map[string]any{"enabled": true},
+		"openconnect": map[string]string{"server": "vpn.example"},
+	})
+	_, st := h.call("POST", "/up", "")
+	if st.State != StateNeedsOTP || st.Pin != "pin-sha256:AAAA=" {
+		t.Fatalf("first up: %+v", st)
+	}
+	_, st = h.call("POST", "/otp", `{"code":"123456"}`)
+	if st.State != StateUp || st.IP != "10.9.8.7" {
+		t.Fatalf("otp: %+v", st)
+	}
+	if got := h.read("login"); got != "pw/123456" {
+		t.Fatalf("login stdin = %q", got)
+	}
+	if got := h.read("cookie_used"); got != "ck-123456" {
+		t.Fatalf("cookie = %q", got)
+	}
+	// the cookie never reaches the log
+	if data, _, _, _ := h.log.From(0); bytes.Contains(data, []byte("ck-123456")) {
+		t.Fatal("cookie leaked into the log")
+	}
+	_, st = h.call("POST", "/down", "")
+	if st.State != StateDown || h.s.drv.Alive() {
+		t.Fatalf("down: %+v", st)
+	}
+	// the saved cookie brings it back without a code
+	_, st = h.call("POST", "/up", "")
+	if st.State != StateUp {
+		t.Fatalf("cookie reconnect: %+v", st)
+	}
+}
+
+func TestOpenConnectCertMismatch(t *testing.T) {
+	h := newHarness(t, map[string]any{
+		"type":        "openconnect",
+		"otp":         map[string]any{"enabled": false},
+		"openconnect": map[string]string{"server": "vpn.example", "servercert": "pin-sha256:OLD="},
+	})
+	_ = os.WriteFile(filepath.Join(h.fake, "mismatch"), nil, 0o644)
+	_, st := h.call("POST", "/up", "")
+	if st.State != StateCertMismatch || st.MismatchPin != "pin-sha256:NEW=" {
+		t.Fatalf("mismatch: %+v", st)
+	}
+}
+
+func TestWireGuardOTPFromSecret(t *testing.T) {
+	h := newHarness(t, map[string]any{
+		"type": "wireguard",
+		"auth": map[string]string{"user": "bob"},
+		"otp":  map[string]any{"enabled": true, "secret": "JBSWY3DPEHPK3PXPJBSWY3DP"},
+	})
+	conf := "[Interface]\nPrivateKey = x=\n[Peer]\n"
+	_ = os.WriteFile(filepath.Join(h.paths.ConfDir, "connect.conf"), []byte(conf), 0o600)
+	began := time.Now()
+	_, st := h.call("POST", "/up", "")
+	if st.State != StateUp || st.IP != "wg0" {
+		t.Fatalf("up: %+v", st)
+	}
+	// the first code had 1s left: the agent waited for the next one
+	if el := time.Since(began); el < 2*time.Second {
+		t.Fatalf("did not wait for a fresh code (%s)", el)
+	}
+	if got := h.read("wg_env"); got != "OTP_CODE=222222 VPN_USER=bob" {
+		t.Fatalf("hook env = %q", got)
+	}
+	fi, err := os.Stat(filepath.Join(h.paths.StateDir, "wg0.conf"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("wg0.conf: %v %v", fi, err)
+	}
+	_, st = h.call("POST", "/down", "")
+	if st.State != StateDown || h.read("wgup") != "" {
+		t.Fatalf("down: %+v", st)
+	}
+}
+
+func TestOpenVPNManualOTPAndDrop(t *testing.T) {
+	h := newHarness(t, map[string]any{
+		"type": "openvpn",
+		"auth": map[string]string{"user": "u", "password": "pw"},
+		"otp":  map[string]any{"enabled": true},
+	})
+	_ = os.WriteFile(filepath.Join(h.paths.ConfDir, "connect.ovpn"), []byte("client\nremote x 1194\n"), 0o600)
+	_, st := h.call("POST", "/up", "")
+	if st.State != StateNeedsOTP {
+		t.Fatalf("up: %+v", st)
+	}
+	_, st = h.call("POST", "/otp", `{"code":"654321"}`)
+	if st.State != StateUp || st.IP != "tun7" {
+		t.Fatalf("otp: %+v", st)
+	}
+	if got := h.read("auth_seen"); got != "u\npw654321" {
+		t.Fatalf("manual OTP auth file = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(h.paths.StateDir, "auth")); !os.IsNotExist(err) {
+		t.Fatal("auth file with a one-time code was left behind")
+	}
+	// the fake exits after a second: the watcher has to notice
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for st.State == StateUp && ctx.Err() == nil {
+		st = h.s.Wait(ctx, st.Seq)
+	}
+	if st.State != StateFailed {
+		t.Fatalf("drop not noticed: %+v", st)
+	}
+}
+
+func TestOpenVPNNoConfig(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "openvpn", "otp": map[string]any{"enabled": false}})
+	_, st := h.call("POST", "/up", "")
+	if st.State != StateFailed || !strings.Contains(st.Error, "no *.ovpn") {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestConfigFromBody(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "openvpn"})
+	_ = os.WriteFile(filepath.Join(h.paths.ConfDir, "connect.conf"), []byte("[Interface]\n"), 0o600)
+	// the file says openvpn; the body (what MulVCM has now) says wireguard
+	_, st := h.call("POST", "/up", `{"config":{"type":"wireguard","otp":{"enabled":false}}}`)
+	if st.Type != "wireguard" || st.State != StateUp {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestMicrosocksRestart(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "wireguard"})
+	sup := newSupervisor("microsocks", h.log, func() (procSpec, bool) {
+		return procSpec{name: "microsocks", args: []string{"-p", "1080"}, out: h.log}, true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+	sup.loop(ctx)
+	if n := strings.Count(h.read("socks_starts"), "start"); n < 2 {
+		t.Fatalf("microsocks started %d times, want a restart", n)
+	}
+}
+
+func TestLogsFollow(t *testing.T) {
+	h := newHarness(t, map[string]any{"type": "wireguard"})
+	h.log.Printf("before")
+	_, _, end, _ := h.log.From(-1)
+	req, _ := http.NewRequest("GET", h.srv.URL+"/logs?follow=1&from=-1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.Header.Get("X-Log-Start") != strconv.FormatInt(end, 10) {
+		t.Fatalf("X-Log-Start = %s, want %d", res.Header.Get("X-Log-Start"), end)
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		h.log.Printf("after")
+	}()
+	buf := make([]byte, 256)
+	n, _ := res.Body.Read(buf)
+	if got := string(buf[:n]); !strings.Contains(got, "after") || strings.Contains(got, "before") {
+		t.Fatalf("followed %q", got)
+	}
+}
+
+func TestTerminalSpec(t *testing.T) {
+	log := NewLogBuf(1<<16, io.Discard)
+	if terminalSpec(&Config{Name: "x"}, log) != nil {
+		t.Fatal("no terminal section must mean no node-terminal")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/node-terminal", []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	sp := terminalSpec(&Config{Name: "corp", Terminal: &Terminal{Token: "s3cret", AllowOrigin: "https://localhost:8443"}}, log)
+	if sp == nil || sp.uid != 1000 {
+		t.Fatalf("want a spec as uid 1000, got %+v", sp)
+	}
+	args := strings.Join(sp.args, " ")
+	if strings.Contains(args, "s3cret") {
+		t.Fatal("token must not be on the command line")
+	}
+	if !strings.Contains(args, "--allow-origin https://localhost:8443") || !strings.Contains(strings.Join(sp.env, " "), "NODE_TERMINAL_TOKEN=s3cret") {
+		t.Fatalf("args %q env %q", args, sp.env)
+	}
+}
+
+func TestListenAddr(t *testing.T) {
+	for _, c := range []struct {
+		env  string
+		cfg  *Config
+		want string
+	}{
+		{"", nil, "127.0.0.1:7070"},
+		{"", &Config{}, "127.0.0.1:7070"},
+		{"", &Config{ProxyTun: true}, ":7070"},
+		{"127.0.0.1:9", &Config{ProxyTun: true}, "127.0.0.1:9"},
+	} {
+		if got := listenAddr(Paths{Listen: c.env}, c.cfg); got != c.want {
+			t.Errorf("listenAddr(%q, %+v) = %q, want %q", c.env, c.cfg, got, c.want)
+		}
+	}
+}
+
+func TestSiteCerts(t *testing.T) {
+	conf, live := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(conf, "default.conf"), []byte("server { listen 443 ssl default_server; server_name _; }\n"), 0o644)
+	os.WriteFile(filepath.Join(conf, "proxmox.conf"), []byte(`
+server {
+    listen 443 ssl;
+    # server_name commented.example.com;
+    server_name proxmox.vcm.example.com;
+    location / { proxy_pass https://10.0.0.2:8006; }
+}
+server { listen [::]:443 ssl http2; server_name kibana.example.com *.example.com ~^re\.x$ .suffix.com; }
+# plain http: no certificate
+server { listen 80; server_name plain.example.org; location / { return 200; } }
+server {
+    listen 8080;
+    # listen 443 ssl;
+    server_name commented-ssl.example.org;
+}
+`), 0o644)
+	made, err := issueSiteCerts(conf, live, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(made, ","); got != "example.com,kibana.example.com,proxmox.vcm.example.com,suffix.com" {
+		t.Fatalf("made %q", got)
+	}
+	b, err := os.ReadFile(filepath.Join(live, "example.com", "fullchain.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(b)
+	c, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VerifyHostname("anything.example.com"); err != nil {
+		t.Fatalf("wildcard: %v", err)
+	}
+	b, _ = os.ReadFile(filepath.Join(live, "suffix.com", "fullchain.pem"))
+	blk, _ = pem.Decode(b)
+	c, _ = x509.ParseCertificate(blk.Bytes)
+	for _, h := range []string{"suffix.com", "a.suffix.com"} {
+		if err := c.VerifyHostname(h); err != nil {
+			t.Fatalf("%s not covered: %v", h, err)
+		}
+	}
+	b, _ = os.ReadFile(filepath.Join(live, "proxmox.vcm.example.com", "fullchain.pem"))
+	blk, _ = pem.Decode(b)
+	c, _ = x509.ParseCertificate(blk.Bytes)
+	for _, h := range []string{"proxmox.vcm.example.com", "node1.proxmox.vcm.example.com"} {
+		if err := c.VerifyHostname(h); err != nil {
+			t.Fatalf("%s not covered: %v", h, err)
+		}
+	}
+	if st, _ := os.Stat(filepath.Join(live, "example.com", "privkey.pem")); st.Mode().Perm() != 0o600 {
+		t.Fatalf("privkey mode %v", st.Mode().Perm())
+	}
+	// the SNI map hands every site its folder, the rest _default
+	mapFile := filepath.Join(conf, "out", "mulvcm-certs.conf")
+	if err := writeCertMap(mapFile, live, siteDomains(conf)); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := os.ReadFile(mapFile)
+	for _, want := range []string{
+		"    .proxmox.vcm.example.com " + filepath.Join(live, "proxmox.vcm.example.com", "privkey.pem") + ";",
+		"    default " + filepath.Join(live, "_default", "fullchain.pem") + ";",
+		"ssl_certificate_key $mulvcm_key;",
+	} {
+		if !strings.Contains(string(m), want) {
+			t.Fatalf("map lacks %q:\n%s", want, m)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(live, "_default", "privkey.pem")); err != nil {
+		t.Fatal(err)
+	}
+	// a reload only adds what is missing
+	os.WriteFile(filepath.Join(conf, "new.conf"), []byte("server { ssl on; server_name new.example.org; }"), 0o644)
+	if made, _ := issueSiteCerts(conf, live, true); strings.Join(made, ",") != "new.example.org" {
+		t.Fatalf("reload made %v", made)
+	}
+}

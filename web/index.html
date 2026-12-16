@@ -15,6 +15,8 @@
       <!-- Proxies and Compose are parked until the connector flow settles -->
       <button data-tab="proxies" hidden>Proxies</button>
       <button data-tab="compose" hidden>Compose</button>
+      <!-- DANGEROUS_* modules: shown only when MulVCM was started with one on -->
+      <button data-tab="terminal" id="terminal-btn" class="danger-tab" hidden>Terminal</button>
     </nav>
     <span class="spacer"></span>
     <span id="engine" class="conn" hidden></span>
@@ -29,6 +31,25 @@
         <ul id="vpn-list" class="list"></ul>
       </aside>
       <div class="pane" id="vpn-pane"><p class="empty">Select or create a connection.</p></div>
+    </section>
+
+    <section id="tab-terminal" class="tab">
+      <div class="pane term-pane">
+        <p class="danger-note">
+          <b>Dangerous module.</b> These shells run <em>inside</em> your VPNs: anyone with
+          this page and a node token is in all of them at once. Turn it off again by
+          unsetting <code>DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS</code>.
+        </p>
+        <div id="term-nodes"></div>
+        <div id="term-web" class="term-web" hidden>
+          <div class="term-web-head">
+            <span>web-terminal at <a id="term-web-link" target="_blank" rel="noopener"></a> —
+              open it in its own tab once to accept its certificate, then press
+              <b>Trust Certificate</b> there for each node.</span>
+          </div>
+          <iframe id="term-frame" title="web-terminal" allow="clipboard-read; clipboard-write"></iframe>
+        </div>
+      </div>
     </section>
 
     <section id="tab-proxies" class="tab">
@@ -117,9 +138,10 @@
         <select name="type">
           <option value="openconnect">openconnect (Cisco AnyConnect, GlobalProtect, …)</option>
           <option value="openvpn">openvpn (.ovpn config file)</option>
+          <option value="wireguard">wireguard (wg-quick .conf file)</option>
         </select>
       </label>
-      <label>Server <input name="server" placeholder="vpn.example.com/group" required></label>
+      <label id="row-server">Server <input name="server" placeholder="vpn.example.com/group" required></label>
       <label id="row-protocol">Protocol
         <select name="protocol">
           <option value="anyconnect">anyconnect (Cisco / ocserv)</option>
@@ -133,21 +155,48 @@
       </label>
       <label>Container name <input name="container" list="containers" placeholder="empty = VPN-&lt;name&gt;"></label>
       <datalist id="containers"></datalist>
-      <label>Username <input name="user" autocomplete="off"></label>
-      <label>Password <input name="password" type="password" autocomplete="new-password"></label>
       <label id="row-ovpnconfig">OpenVPN config
         <textarea name="ovpnConfig" rows="6" spellcheck="false" autocomplete="off"
-          placeholder="paste the .ovpn here, or its base64 — saved to connector/&lt;name&gt;/openvpn/client.ovpn"></textarea>
+          placeholder="paste the .ovpn here, or its base64 — saved to connector/&lt;name&gt;/conf/connect.ovpn"></textarea>
       </label>
+      <label id="row-wgconfig">WireGuard config
+        <textarea name="wgConfig" rows="6" spellcheck="false" autocomplete="off"
+          placeholder="paste the .conf ([Interface] + [Peer]) here, or its base64 — saved to connector/&lt;name&gt;/conf/connect.conf"></textarea>
+      </label>
+      <div class="row-head">
+        <span>Credential</span>
+        <label class="check"><input type="checkbox" name="hasCreds" checked> enable credential input</label>
+      </div>
+      <div class="sub-fields" id="creds-fields">
+        <label>Username <input name="user" autocomplete="off" placeholder="Username"></label>
+        <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+      </div>
+      <div class="row-head">
+        <span>OTP</span>
+        <label class="check"><input type="checkbox" name="hasOtp" checked> enable otp mode</label>
+      </div>
+      <div class="sub-fields" id="otp-fields">
+        <label>OTP Secret <input name="otpSecret" type="password" autocomplete="off" spellcheck="false"
+          title="TOTP seed (base32, or an otpauth:// link): codes are generated for you. Empty = the code is asked at connect."></label>
+        <label class="check sub" id="row-manualotp"><input type="checkbox" name="manualOtp" checked> manual OTP — the code goes next to the password (<code>pw123456</code>), one attempt, no retry</label>
+      </div>
+      <div class="ports-row">
+        <span>Ports</span>
+        <div class="ports-fields">
+          <div class="port-list" id="port-list"></div>
+          <button type="button" id="port-add" title="one per line, [ip:]host:container — nginx listens on 443; paste several lines at once">+ add port</button>
+        </div>
+      </div>
       <p id="profile-ovpnnote" class="status" hidden></p>
-      <label class="check"><input type="checkbox" name="hasOtp" checked> has OTP — a one-time code is asked at login, so the container waits for a human</label>
-      <label class="check sub" id="row-manualotp"><input type="checkbox" name="manualOtp" checked> manual OTP — the code goes next to the password (<code>pw123456</code>), one attempt, no retry</label>
       <menu>
         <button value="cancel" formnovalidate>Cancel</button>
         <button value="save" class="primary">Save</button>
       </menu>
     </form>
   </dialog>
+
+  <!-- toasts: a manual popover is top layer, so it shows above an open modal dialog -->
+  <div id="toasts" popover="manual" aria-live="polite"></div>
 
   <!-- Monaco, served from this container; missing vs/ just leaves the textarea in place -->
   <script src="/vs/loader.js"></script>

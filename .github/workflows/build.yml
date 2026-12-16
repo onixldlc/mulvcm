@@ -73,6 +73,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # the connector agent's own tests (fake VPN clients on PATH)
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+          cache: false
+
+      - name: Test the agent
+        working-directory: agent
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
       - uses: docker/setup-buildx-action@v3
 
       # One build, loaded locally, smoke tested and then pushed as-is. The
@@ -102,7 +114,7 @@ jobs:
             node --version
             docker --version
             docker compose version
-            openconnect --version | head -1
+            openssl version
             [ -x /sbin/tini ] || { echo "tini missing"; exit 1; }
             echo "runtime tools present"
 
@@ -111,33 +123,34 @@ jobs:
             done
             echo "server and ui present"
 
-            S=/app/seed/services
-            [ -f $S/docker-compose.yml ] || { echo "seed compose missing"; exit 1; }
-            for c in corp-openvpn lab-openconnect jump-ssh; do
-              [ -f $S/connectors/$c/Dockerfile ] || { echo "seed $c/Dockerfile missing"; exit 1; }
-              [ -f $S/connectors/$c/.env ] || { echo "seed $c/.env missing"; exit 1; }
-            done
-            grep -q "^OC_SERVER=" $S/connectors/lab-openconnect/.env || { echo "lab-openconnect is not an openconnect connector"; exit 1; }
-            echo "seed tree present"
+            # connector builds copy the agent out of this image
+            A=/app/agent/mulvcm-agent
+            [ -x "$A" ] || { echo "mulvcm-agent missing"; exit 1; }
+            "$A" --help 2>&1 | grep -q "usage: mulvcm-agent" || { echo "mulvcm-agent does not run"; exit 1; }
+            echo "mulvcm-agent present"
           '
           echo "content smoke test passed"
         env:
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
 
       - name: Smoke test a run end to end
-        # The deploy promise: one compose file, ./services seeded on first
-        # start, owned by the host user, and compose run from inside MulVCM
-        # resolving paths to the HOST directory (the symlink alias).
+        # The deploy promise: one compose file, ./services created on first start,
+        # a connection made through the API turns into files owned by the host user,
+        # compose run from inside MulVCM resolves paths to the HOST directory, and the
+        # connector it generated really builds (with the agent from this image).
         run: |
           set -euo pipefail
 
           DEPLOY="${RUNNER_TEMP}/deploy"
           mkdir -p "${DEPLOY}/services" "${DEPLOY}/data"
           HOST_WS="${DEPLOY}/services"
+          API="http://127.0.0.1:8080/api"
+          T="t=ci-token"
 
           docker run -d --name mulvcm-ci \
             -p 8080:8080 \
             -e TOKEN=ci-token \
+            -e MULVCM_IMAGE="${IMAGE_NAME}:ci" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "${HOST_WS}:/services" \
             -v "${DEPLOY}/data:/data" \
@@ -145,9 +158,7 @@ jobs:
 
           ok=0
           for _ in $(seq 1 30); do
-            if curl -fsS "http://127.0.0.1:8080/api/profiles?t=ci-token" >/dev/null 2>&1; then
-              ok=1; break
-            fi
+            if curl -fsS "${API}/profiles?${T}" >/dev/null 2>&1; then ok=1; break; fi
             sleep 1
           done
           if [[ "${ok}" != "1" ]]; then
@@ -158,76 +169,92 @@ jobs:
 
           # The shell is public; the API is not.
           curl -fsS http://127.0.0.1:8080/ | grep -q "<title>MulVCM</title>"
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/profiles)
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${API}/profiles")
           if [[ "${code}" != "401" ]]; then
             echo "expected 401 without a token, got ${code}"; exit 1
           fi
           echo "token gates the api"
 
-          # Seeded on the host, owned by whoever owns ./services (the runner).
-          [ -f "${HOST_WS}/docker-compose.yml" ] || { echo "services not seeded"; exit 1; }
-          [ -f "${HOST_WS}/connectors/lab-openconnect/.env" ] || { echo "connectors not seeded"; exit 1; }
-          owner="$(stat -c '%u' "${HOST_WS}/connectors/lab-openconnect/.env")"
-          if [[ "${owner}" != "$(id -u)" ]]; then
-            echo "seeded files owned by uid ${owner}, expected $(id -u)"; exit 1
-          fi
-          echo "services seeded, owned by the host user"
-
           # The host path of /services was found and aliased.
           docker logs mulvcm-ci 2>&1 | grep -q "is ${HOST_WS} on the host" || {
             echo "host path of /services was not detected"; exit 1; }
-          echo "host path detected"
+          [ -d "${HOST_WS}/connector" ] && [ -d "${HOST_WS}/creds" ] || { echo "workspace not created"; exit 1; }
+          echo "workspace created, host path detected"
 
-          # The openconnect connector shows up as a connection by itself.
-          curl -fsS "http://127.0.0.1:8080/api/profiles?t=ci-token" | tee /tmp/profiles.json
-          grep -q '"envFile":"connectors/lab-openconnect/.env"' /tmp/profiles.json || {
-            echo "lab-openconnect connector not linked"; exit 1; }
-          echo "connector linked"
-
-          # Real compose, run by MulVCM: relative build contexts must come out
-          # as HOST paths, or every build/bind mount would miss.
-          job=$(curl -fsS -X POST "http://127.0.0.1:8080/api/compose?t=ci-token" \
-            -H 'Content-Type: application/json' \
-            -d '{"file":"docker-compose.yml","args":"config"}' | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-          [[ -n "${job}" ]] || { echo "compose job did not start"; exit 1; }
-          done=0
-          for _ in $(seq 1 30); do
-            if curl -fsS "http://127.0.0.1:8080/api/jobs?t=ci-token" | grep -q "\"id\":\"${job}\"[^}]*\"running\":false"; then
-              done=1; break
+          # wait_job <id> <seconds>: the job ends with exit code 0, or its log is shown
+          wait_job() {
+            local id="$1" secs="$2" info=""
+            for _ in $(seq 1 "${secs}"); do
+              info=$(curl -fsS "${API}/jobs?${T}" | python3 -c "import json,sys; j=[x for x in json.load(sys.stdin) if x['id']=='$1']; print('' if not j or j[0]['running'] else j[0]['exitCode'])")
+              [[ -n "${info}" ]] && break
+              sleep 1
+            done
+            curl -sN -m 3 "${API}/jobs/${id}/log?${T}" > "/tmp/job-${id}.txt" || true
+            if [[ "${info}" != "0" ]]; then
+              cat "/tmp/job-${id}.txt"; echo "job ${id} ended with '${info}'"; return 1
             fi
-            sleep 1
-          done
-          [[ "${done}" == "1" ]] || { echo "compose config never finished"; exit 1; }
-          curl -sN -m 3 "http://127.0.0.1:8080/api/jobs/${job}/log?t=ci-token" > /tmp/job.txt || true
-          cat /tmp/job.txt
-          grep -q "${HOST_WS}/connectors/corp-openvpn" /tmp/job.txt || {
-            echo "compose resolved paths somewhere other than the host dir"; exit 1; }
-          grep -q '"exitCode":0' <(curl -fsS "http://127.0.0.1:8080/api/jobs?t=ci-token") || {
-            echo "compose config failed"; exit 1; }
+          }
+          # compose <args...>: run compose on services/docker-compose.yml through MulVCM, print the job id
+          compose() {
+            local args="$*"
+            curl -fsS -X POST "${API}/compose?${T}" -H 'Content-Type: application/json' \
+              -d "{\"file\":\"docker-compose.yml\",\"args\":\"${args}\"}" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])"
+          }
+
+          # A connection made through the API: its .json (secret, mode 600, host
+          # user's), its Dockerfile and its compose service with the ports it was given.
+          curl -fsS -X POST "${API}/connectors?${T}" -H 'Content-Type: application/json' \
+            -d '{"name":"ci-oc","type":"openconnect","server":"vpn.example.com","hasOtp":false,"publish":["127.0.0.1:18443:443"]}' \
+            | tee /tmp/created.json
+          echo
+          CREDS="${HOST_WS}/creds/ci-oc.json"
+          [ -f "${CREDS}" ] || { echo "creds/ci-oc.json not written"; exit 1; }
+          [[ "$(stat -c '%a' "${CREDS}")" == "600" ]] || { echo "creds/ci-oc.json is not mode 600"; exit 1; }
+          [[ "$(stat -c '%u' "${CREDS}")" == "$(id -u)" ]] || { echo "creds/ci-oc.json not owned by the host user"; exit 1; }
+          grep -q "FROM ${IMAGE_NAME}:ci AS agent" "${HOST_WS}/connector/ci-oc/Docker/Dockerfile" || {
+            echo "connector Dockerfile does not take the agent from this image"; exit 1; }
+          grep -q '"127.0.0.1:18443:443"' "${HOST_WS}/docker-compose.yml" || { echo "compose lacks the connection's port"; exit 1; }
+          echo "connection written: .json 600 + host user, Dockerfile, compose port"
+
+          # A host port another connection holds is refused, naming the holder.
+          code=$(curl -s -o /tmp/clash.json -w '%{http_code}' -X POST "${API}/connectors?${T}" -H 'Content-Type: application/json' \
+            -d '{"name":"ci-clash","type":"openconnect","server":"vpn.example.com","hasOtp":false,"publish":["0.0.0.0:18443:443"]}')
+          cat /tmp/clash.json; echo
+          [[ "${code}" == "409" ]] && grep -q "ci-oc" /tmp/clash.json || { echo "a taken port was accepted (${code})"; exit 1; }
+          curl -fsS "${API}/ports?${T}" | grep -q '"port":18443' || { echo "/api/ports does not list 18443"; exit 1; }
+          echo "port clash refused, used ports listed"
+
+          # Real compose, run by MulVCM: build contexts come out as HOST paths.
+          job=$(compose config)
+          wait_job "${job}" 60
+          grep -q "${HOST_WS}/connector/ci-oc" "/tmp/job-${job}.txt" || {
+            cat "/tmp/job-${job}.txt"; echo "compose resolved paths somewhere other than the host dir"; exit 1; }
           echo "compose resolves paths to the host dir"
 
-          # Editor + base64 helper write into the connector's .env, mode 600.
-          curl -fsS -X PUT "http://127.0.0.1:8080/api/file?t=ci-token" \
-            -H 'Content-Type: application/json' \
-            -d '{"path":"connectors/corp-openvpn/client.ovpn","content":"client\nremote vpn.example 1194\n"}' >/dev/null
-          curl -fsS -X POST "http://127.0.0.1:8080/api/env/from-file?t=ci-token" \
-            -H 'Content-Type: application/json' \
-            -d '{"file":"connectors/corp-openvpn/client.ovpn","envFile":"connectors/corp-openvpn/.env","key":"CONFIG_BASE64"}' >/dev/null
-          ENVF="${HOST_WS}/connectors/corp-openvpn/.env"
-          sed -n 's/^CONFIG_BASE64=//p' "${ENVF}" | base64 -d | grep -q "remote vpn.example 1194" || {
-            echo "CONFIG_BASE64 did not round-trip"; exit 1; }
-          [[ "$(stat -c '%a' "${ENVF}")" == "600" ]] || { echo ".env is not mode 600"; exit 1; }
-          echo "base64 into .env round-trips, mode 600"
+          # The generated connector builds, with the agent copied out of this image.
+          job=$(compose build ci-oc)
+          wait_job "${job}" 600
+          # no image: in the service, so compose names it <project>-<service>
+          IMG=mulvcm-connections-ci-oc
+          docker image inspect "${IMG}" >/dev/null || { echo "connector image ${IMG} not found after the build"; exit 1; }
+          docker run --rm --entrypoint sh "${IMG}" -c '
+            set -eu
+            for b in mulvcm-agent openconnect nginx curl quick-gotp tini; do
+              command -v "$b" >/dev/null || { echo "connector lacks $b"; exit 1; }
+            done
+            mulvcm-agent --help 2>&1 | grep -q "usage: mulvcm-agent"
+          '
+          echo "connector image builds and has its tools"
 
           # A traversing path is refused.
-          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080/api/file?path=../../etc/passwd&t=ci-token")
+          code=$(curl -s -o /dev/null -w '%{http_code}' "${API}/file?path=../../etc/passwd&${T}")
           if [[ "${code}" == "200" ]]; then
             echo "a traversing path was served"; exit 1
           fi
           echo "traversing path refused (${code})"
 
           # Sidecar discovery runs against the real engine without error.
-          curl -fsS "http://127.0.0.1:8080/api/sidecars?t=ci-token" >/dev/null
+          curl -fsS "${API}/sidecars?${T}" >/dev/null
           echo "sidecar discovery answers"
 
           docker rm -f mulvcm-ci >/dev/null
@@ -294,8 +321,8 @@ jobs:
           files: docker/docker-compose.yml
           body: |
             MulVCM — Multi VPN Connection Manager. One web UI for many VPN
-            connectors (OpnSOCKS, sshSOCKS, interactive openconnect), their
-            nginx sidecars, and the compose file that runs them.
+            connectors (openconnect, openvpn, wireguard), each in its own container
+            and network with nginx in front, and the compose file that runs them.
 
             ```
             ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:${{ needs.determine-version.outputs.version }}

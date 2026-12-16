@@ -1,0 +1,9 @@
+# Rootless podman: mount podman's user socket instead of /var/run/docker.sock, so no
+# DOCKER_SOCK has to be exported. Same container path, so it replaces the deploy
+# file's socket mount rather than adding a second one. From the repo root:
+#   podman compose -f docker/docker-compose.yml -f docker/compose.dev.yml -f docker/compose.podman.yml up -d --build
+# XDG_RUNTIME_DIR is /run/user/<uid> in a normal login session.
+services:
+  mulvcm:
+    volumes:
+      - ${XDG_RUNTIME_DIR}/podman/podman.sock:/var/run/docker.sock

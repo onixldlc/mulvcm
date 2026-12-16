@@ -1,39 +1,59 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
-import { CREDS_DIR, CONNECTOR_DIR } from "./connectors.js";
-import { readEnvSync, remove as removeFile, resolveSafe, upsertEnvFile, writeText } from "./files.js";
+import { AGENT_NETWORK, AGENT_PORT, MULVCM_IMAGE, PROXY_TUN, NODE_TERMINAL_IMAGE, TERMINALS, WEB_TERMINAL_CONTAINER, WEB_TERMINAL_IMAGE, WEB_TERMINAL_PORT } from "./config.js";
+import { CERTS_DIR, CONNECTOR_DIR, CREDS_DIR, connRel, listConns, migrateEnvCreds, newAgentToken, readConnSync, slugOf, tidy, writeConn, type ConnFile } from "./connfile.js";
+import { mkdirOwned, remove as removeFile, resolveSafe, writeText } from "./files.js";
 import type { Profile, ProfileStore, VpnType } from "./store.js";
 import { HttpError } from "./util.js";
+import { CERT_FILE, renewCert } from "./certs.js";
+import { checkPublish, clashes, heldByOthers, usedPorts } from "./ports.js";
 
 /**
  * MulVCM owns the files of every connection:
  *
- *   connector/<name>/Dockerfile   openconnect + microsocks on Debian
- *   connector/<name>/start.sh     PID 1 of the container
- *   creds/<name>.env              credentials — the source of truth
- *   docker-compose.yml            one service per connection, generated from the .envs
+ *   connector/<name>/Docker/Dockerfile     the client + microsocks + nginx on Debian
+ *   connector/<name>/Docker/entrypoint.sh  the container's command: hands over to the agent
+ *   creds/<name>.json                    the connection — the source of truth
+ *   docker-compose.yml                   one service per connection, generated from the .jsons
  *
- * Creating or editing a connection in the VPNs tab rewrites all of them, so hand edits
- * to the generated files do not survive the next save. The `.env` is the exception:
- * MulVCM only sets the keys it owns and leaves the rest of the file alone.
+ * Creating or editing a connection in the VPNs tab rewrites the connector folder and
+ * the compose file, so hand edits there do not survive the next save. The .json is
+ * read, changed and written back whole; nginx/ and conf/ are never touched.
  */
 
 export const COMPOSE_FILE = "docker-compose.yml";
+/** project name of the generated compose file; MulVCM labels the network with it */
+export const COMPOSE_PROJECT = "mulvcm-connections";
 /**
  * Folders inside a connector that regeneration leaves alone: nginx holds config no
- * generator could guess, openvpn holds the .ovpn you were handed. Both are mounted
- * into the container as they are.
+ * generator could guess, conf holds the config file you were handed (connect.ovpn or
+ * connect.conf). Both are mounted into the container as they are. openvpn/ and
+ * wireguard/ are where that file lived before conf/; they are only ever emptied by the
+ * move into conf/, never deleted with something still in them.
  */
-const KEEP_DIRS = ["nginx", "openvpn"];
+const KEEP_DIRS = ["nginx", "conf", "openvpn", "wireguard"];
+/** connector/<name>/conf: the .ovpn or wg .conf, mounted read-only on CONF_MOUNT */
+const CONF_DIR = "conf";
+const CONF_MOUNT = "/etc/mulvcm/conf";
+/** certs/ in the workspace, read-only: nginx's certificate, shared by every connector */
+const CERT_MOUNT = "/etc/nginx/ssl";
+/** where the agent reads creds/<name>.json */
+const CONN_MOUNT = "/etc/mulvcm/connection.json";
 const SOCKS_PORT_BASE = 12080;
 const HTTP_PORT_BASE = 18080;
+/** DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS: node-terminal (container :7022), published on 127.0.0.1 only */
+const TERMINAL_PORT_BASE = 17022;
+const TERMINAL_PORT = 7022;
 
 export interface ConnectorInput {
   name?: string;
-  /** openconnect (the default) or openvpn, which runs a .ovpn config instead. */
+  /** openconnect (the default), openvpn (a .ovpn config) or wireguard (a wg .conf). */
   type?: VpnType;
-  /** openvpn: the .ovpn itself or base64 of it, saved into the connector's openvpn/. */
+  /** openvpn: the .ovpn itself or base64 of it, saved as conf/connect.ovpn. */
   ovpnConfig?: string;
+  /** wireguard: the wg-quick .conf itself or base64 of it, saved as conf/connect.conf. */
+  wgConfig?: string;
   /** openvpn: the one-time code goes next to the password, in one attempt. */
   manualOtp?: boolean;
   server?: string;
@@ -41,21 +61,35 @@ export interface ConnectorInput {
   container?: string;
   user?: string;
   password?: string;
-  /** true = the server asks for a one-time code, so a human has to be there. */
+  /** true = the server asks for a one-time code. */
   hasOtp?: boolean;
+  /**
+   * TOTP seed (base32 or an otpauth:// link). With OTP on, the agent generates the
+   * code from it instead of asking a human. Empty on an edit = keep the stored one.
+   */
+  otpSecret?: string;
+  /** credential input switched off: drop the stored password too */
+  clearPassword?: boolean;
+  /**
+   * the host ports to publish, compose lines ("127.0.0.1:8443:443"), instead of the one
+   * MulVCM picks for nginx; null = go back to MulVCM's; absent on an edit = unchanged
+   */
+  publish?: string[] | null;
 }
 
 export interface ConnectorResult {
-  /** lowercase form used for the folder, the .env, the compose service and the image */
+  /** lowercase form used for the folder, the .json, the compose service and the image */
   name: string;
   type: VpnType;
   /** the name as it was typed, shown in the VPNs tab */
   label: string;
   container: string;
   dir: string;
-  envFile: string;
+  connFile: string;
   socksPort: number;
   httpPort: number;
+  /** the user's own port lines, when the connection has them */
+  publish?: string[];
   files: string[];
   profileId: string;
 }
@@ -63,11 +97,11 @@ export interface ConnectorResult {
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}[A-Za-z0-9]$/;
 
 /**
- * Folder, .env, compose service and image name of a connection. Docker image
+ * Folder, .json, compose service and image name of a connection. Docker image
  * references must be lowercase, so "Corp-VPN" becomes "corp-vpn" on disk while the
- * name you typed is kept in OC_NAME and is what the VPNs tab shows. Two names that
- * differ only in case are therefore the same connection, which is what you want:
- * "Corp" and "corp" would otherwise fight over one image.
+ * name you typed is kept in the .json's "name" and is what the VPNs tab shows. Two
+ * names that differ only in case are therefore the same connection, which is what you
+ * want: "Corp" and "corp" would otherwise fight over one image.
  */
 export function slugify(name: string): string {
   return name.trim().toLowerCase();
@@ -78,25 +112,67 @@ export function defaultContainer(name: string): string {
   return `VPN-${name}`;
 }
 
-// ------------------------------------------------------------------- templates
+// ------------------------------------------------------------------ Dockerfile
 
-function dockerfileOc(name: string): string {
-  return `# ${name} — openconnect + microsocks + nginx on Debian.
+/** What each type installs next to nginx, microsocks and the agent. */
+const CLIENT: Record<VpnType, { label: string; packages: string; conf?: string }> = {
+  openconnect: { label: "openconnect", packages: "openconnect vpnc-scripts" },
+  openvpn: { label: "openvpn", packages: "openvpn iptables", conf: "connect.ovpn" },
+  // wireguard-go is the fallback for hosts without the wireguard kernel module
+  wireguard: { label: "wireguard", packages: "wireguard-tools wireguard-go openresolv iptables", conf: "connect.conf" },
+};
+
+function dockerfile(name: string, container: string, type: VpnType): string {
+  const c = CLIENT[type];
+  return `# ${name} — ${c.label}${PROXY_TUN ? " + microsocks" : ""} + nginx on Debian, run by mulvcm-agent.
 #
 # Built from connector/${name}/ as the context:
-#   Docker/Dockerfile   this file
-#   bin/*.sh            the login steps, installed into /usr/local/bin
-#   nginx/              your own config, mounted at run time (never baked in)
+#   Docker/Dockerfile     this file
+#   Docker/entrypoint.sh  the container's command (under tini): execs mulvcm-agent
+#   nginx/                your own config, mounted at run time (never baked in)${
+    c.conf
+      ? `
+#   conf/${c.conf.padEnd(15)} your ${type === "openvpn" ? ".ovpn" : "wg .conf"}, mounted at run time (never baked in)`
+      : ""
+  }
 #
-# microsocks is PID 1, so the SOCKS5 port is up whether or not the VPN is. nginx runs
-# in the same network namespace, so it can proxy to hosts that only exist behind the
-# tunnel. The login steps are separate scripts, run by MulVCM or by hand:
+# mulvcm-agent (under tini) keeps nginx (:443)${PROXY_TUN ? " and microsocks (SOCKS5, :1080)" : ""} running in the
+# tunnel's network namespace, brings the VPN up and answers MulVCM on :${AGENT_PORT}${PROXY_TUN ? "" : " (loopback\n# only: MulVCM comes in with docker exec)"}.
+# The connection itself is creds/${name}.json, mounted on ${CONN_MOUNT}. By hand:
 #
-#   docker exec ${name} start.sh     pin the server certificate   (once per server)
-#   docker exec ${name} run.sh       log in and open the tunnel
-#   docker exec ${name} set-otp.sh   the same, with a one-time code
+#   docker exec ${container} mulvcm-agent ctl status
+#   docker exec ${container} mulvcm-agent ctl up | down | otp <code> | logs -f | reload
 #
 # Generated by MulVCM: saving this connection in the VPNs tab overwrites this file.
+${PROXY_TUN ? MICROSOCKS_STAGE : ""}# mulvcm-agent: built into MulVCM's own image (agent/ in its repo); taken from there
+FROM ${MULVCM_IMAGE} AS agent
+
+# quick-gotp: the agent makes the one-time code from otp.secret with it (--temp --one-time)
+FROM docker.io/library/golang:1.23-bookworm AS gotp
+RUN git clone --depth 1 https://github.com/onixldlc/quick-gotp.git /src/quick-gotp
+WORKDIR /src/quick-gotp
+RUN CGO_ENABLED=0 go build -o /out/quick-gotp .
+
+FROM docker.io/library/debian:12-slim
+# curl stays: MulVCM reaches this container only through docker exec (mulvcm-agent ctl,
+# or curl to 127.0.0.1), never over a network, which would join it to every VPN
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends \\
+      ${c.packages} nginx iproute2 iputils-ping dnsutils procps curl ca-certificates tini${TERMINALS ? " openssh-client lrzsz less" : ""} \\
+ && rm -rf /var/lib/apt/lists/*
+${PROXY_TUN ? "COPY --from=microsocks /usr/local/bin/microsocks /usr/local/bin/microsocks\n" : ""}COPY --from=gotp /out/quick-gotp /usr/local/bin/quick-gotp
+COPY --from=agent /app/agent/mulvcm-agent /usr/local/bin/mulvcm-agent
+${TERMINALS ? terminalStage() : ""}# nginx/default.conf (mounted on conf.d) is the default server, not Debian's site
+RUN rm -f /etc/nginx/sites-enabled/default
+COPY Docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+${PROXY_TUN ? `EXPOSE ${AGENT_PORT}\n` : ""}ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+`;
+}
+
+/** DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION only: microsocks, built from source */
+const MICROSOCKS_STAGE = `# DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION=true is set on MulVCM: microsocks,
+# a SOCKS5 proxy into this VPN, published on a host port
 FROM docker.io/library/debian:12-slim AS microsocks
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends ca-certificates git build-essential \\
@@ -105,357 +181,113 @@ RUN git clone --depth 1 https://github.com/rofl0r/microsocks.git /src/microsocks
  && make -C /src/microsocks \\
  && make -C /src/microsocks install
 
-FROM docker.io/library/debian:12-slim
-RUN apt-get update \\
- && apt-get install -y --no-install-recommends \\
-      openconnect vpnc-scripts nginx iproute2 iputils-ping dnsutils procps curl ca-certificates tini \\
- && rm -rf /var/lib/apt/lists/*
-COPY --from=microsocks /usr/local/bin/microsocks /usr/local/bin/microsocks
-COPY bin/ /usr/local/bin/
-# strip CRLF in case the files were edited on Windows, then make them runnable
-RUN sed -i 's/\\r$//' /usr/local/bin/*.sh && chmod +x /usr/local/bin/*.sh
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+`;
+
+/**
+ * Only with DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS. The static binary from node-terminal's own image
+ * (like microsocks from its stage) and the unprivileged user its shells run as; the
+ * agent starts it.
+ */
+function terminalStage(): string {
+  return `# DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS=true is set on MulVCM: node-terminal
+# hands out shells INSIDE this VPN to anyone with its token (creds/<name>.json, terminal)
+COPY --from=${NODE_TERMINAL_IMAGE} /usr/local/bin/node-terminal /usr/local/bin/node-terminal
+RUN useradd -m -u 1000 -s /bin/bash terminal
 `;
 }
 
-function entrypointScript(name: string): string {
-  return `#!/bin/sh
-# PID 1 of ${name}: get the tunnel up if that needs no human, then stay alive.
-set -eu
+/**
+ * connector/<name>/nginx/default.conf, written once into an empty nginx/: nginx's own
+ * default server (the welcome page, on :443 with the entrypoint's self-signed
+ * certificate), plus a commented reverse-proxy example.
+ * The image drops Debian's sites-enabled/default, so this is the only server.
+ */
+const NGINX_DEFAULT = `# Written by MulVCM. Kept up to date only while it is exactly this text: change one
+# byte (or delete it) and MulVCM never touches it again. Delete nginx/ to get it back.
+# Mounted on /etc/nginx/conf.d, so every *.conf here is loaded. nginx runs in the
+# VPN's network namespace and reaches whatever the tunnel reaches; reload after an edit:
+#   docker exec <container> mulvcm-agent ctl reload
 
-BIN="$(dirname "$0")"
-"$BIN/start.sh" || true
-if [ "\${OC_HAS_OTP:-1}" = "0" ]; then
-  "$BIN/run.sh" || true
-else
-  echo "${name}: waiting for a one-time code (MulVCM Start, or set-otp.sh <code>)"
-fi
-if nginx -t >/dev/null 2>&1; then nginx; else echo "${name}: bad nginx config, not started" >&2; fi
+server {
+    listen 443 ssl default_server;
 
-exec microsocks -p "\${SOCKS_PORT:-1080}"
-`;
+    # self-signed, one for every connector: MulVCM makes it fresh on each of its own
+    # starts in certs/ of its workspace. For your own certificate, put it somewhere
+    # else (that folder is overwritten) and point these at it.
+    ssl_certificate     ${CERT_MOUNT}/mulvcm.crt;
+    ssl_certificate_key ${CERT_MOUNT}/mulvcm.key;
+    server_name _;
+
+    root /var/www/html;
+    index index.html index.htm index.nginx-debian.html;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    # Example: publish a service behind the VPN on this port instead.
+    # nginx resolves names with Docker's DNS; for names that only exist behind
+    # the VPN, point a resolver at the VPN's DNS and use a variable:
+    #
+    # resolver 10.8.0.1 valid=30s;
+    # set $upstream http://kibana.corp.internal:5601;
+    #
+    # location / {
+    #     proxy_pass $upstream;
+    #     proxy_set_header Host $host;
+    #     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    #     proxy_set_header X-Forwarded-Proto $scheme;
+    #     proxy_http_version 1.1;
+    #     proxy_set_header Upgrade $http_upgrade;
+    #     proxy_set_header Connection "upgrade";
+    # }
 }
 
-function startScriptOc(name: string): string {
-  return `#!/bin/sh
-# Pin ${name}'s server certificate. --non-inter makes openconnect refuse the unknown
-# cert and print the --servercert line it wants; that fingerprint is the pin.
-set -eu
-
-STATE="\${OC_STATE_DIR:-/var/lib/vpn}"
-mkdir -p "$STATE"
-
-if [ -n "\${OC_SERVERCERT:-}" ] || [ -s "$STATE/servercert" ]; then
-  echo "${name}: already pinned"
-  exit 0
-fi
-
-pin="$(openconnect --authenticate --non-inter --protocol="\${OC_PROTOCOL:-anyconnect}" "$OC_SERVER" 2>&1 |
-  grep -oE 'pin-sha256:[A-Za-z0-9+/=]+' | head -n 1)"
-if [ -z "$pin" ]; then
-  echo "${name}: no fingerprint from $OC_SERVER" >&2
-  exit 1
-fi
-
-printf '%s\\n' "$pin" > "$STATE/servercert"
-echo "SERVERCERT=$pin"   # MulVCM writes this into creds/${name}.env
-`;
-}
-
-function runScriptOc(name: string): string {
-  return `#!/bin/sh
-# Open ${name}'s tunnel. With a code as $1 it logs in with that code, without one it
-# reuses the dumped cookie or the password.
-# 0 up · 10 needs a one-time code · 11 pinned certificate changed · 1 failed
-set -eu
-
-STATE="\${OC_STATE_DIR:-/var/lib/vpn}"
-COOKIE="$STATE/cookie"
-LOG="$STATE/openconnect.log"
-CODE="\${1:-}"
-mkdir -p "$STATE"
-PIN="\${OC_SERVERCERT:-$(cat "$STATE/servercert" 2>/dev/null || true)}"
-[ -n "$PIN" ] || { echo "${name}: not pinned yet — run start.sh" >&2; exit 1; }
-
-# $1 = cookie. Leaves openconnect running in the background.
-tunnel() {
-  # shellcheck disable=SC2086
-  printf '%s\\n' "$1" | openconnect --cookie-on-stdin --servercert="$PIN" \\
-    --protocol="\${OC_PROTOCOL:-anyconnect}" \${OC_EXTRA_ARGS:-} "$OC_SERVER" >> "$LOG" 2>&1 &
-  sleep 3
-  pgrep -x openconnect >/dev/null && grep -m1 -E "Connected as|Configured as" "$LOG"
-}
-
-if [ -z "$CODE" ]; then
-  if pgrep -x openconnect >/dev/null; then echo "${name}: already connected"; exit 0; fi
-  if [ -s "$COOKIE" ] && tunnel "$(cat "$COOKIE")"; then echo "${name}: tunnel up (cookie)"; exit 0; fi
-  if [ "\${OC_HAS_OTP:-1}" != "0" ]; then echo "${name}: a one-time code is needed"; exit 10; fi
-fi
-
-# password on the first line, code on the second: openconnect reads prompts from stdin
-# when it is not a terminal, so no interactive shell is involved
-echo "${name}: logging in as \${OC_USER:-<no user>}"
-# shellcheck disable=SC2086
-printf '%s\\n%s\\n' "\${OC_PASSWORD:-}" "$CODE" | openconnect --authenticate --passwd-on-stdin \\
-  --protocol="\${OC_PROTOCOL:-anyconnect}" --servercert="$PIN" \\
-  \${OC_USER:+--user="$OC_USER"} \${OC_AUTHGROUP:+--authgroup="$OC_AUTHGROUP"} \\
-  \${OC_EXTRA_ARGS:-} "$OC_SERVER" 2>"$LOG" | sed -n "s/^COOKIE='\\(.*\\)'$/\\1/p" > "$COOKIE" || true
-
-if [ ! -s "$COOKIE" ]; then
-  if grep -qiE "certificate didn'?t match|certificate verify failed" "$LOG"; then
-    grep -oE 'pin-sha256:[A-Za-z0-9+/=]+' "$LOG" | head -n 1 | sed 's/^/SERVERCERT_MISMATCH=/'
-    exit 11
-  fi
-  tail -n 5 "$LOG" >&2
-  exit 1
-fi
-
-tunnel "$(cat "$COOKIE")" || { tail -n 5 "$LOG" >&2; exit 1; }
-echo "${name}: tunnel up"
-`;
-}
-
-function setOtpScript(name: string, proc: string): string {
-  return `#!/bin/sh
-# Hand ${name} a one-time code. run.sh does the login.
-#   docker exec ${name} set-otp.sh 123456
-#   echo 123456 | docker exec -i ${name} set-otp.sh
-set -eu
-
-code="\${1:-}"
-[ -n "$code" ] || read -r code || true
-[ -n "$code" ] || { echo "usage: set-otp.sh <code>" >&2; exit 2; }
-
-pkill -INT -x ${proc} 2>/dev/null || true   # one tunnel at a time
-exec "$(dirname "$0")/run.sh" "$code"
-`;
-}
-
-// ----------------------------------------------------------- openvpn templates
-
-// The OpenVPN connector follows https://github.com/onixldlc/OpnSOCKS: a .ovpn config
-// goes in, openvpn runs next to microsocks, and the SOCKS5 port is the way in. The
-// script names and exit codes are the same as the openconnect ones, so MulVCM drives
-// both the same way.
-
-function dockerfileOvpn(name: string): string {
-  return `# ${name} — openvpn + microsocks + nginx on Debian.
+# Example: one site per name on the same port, each in a file of its own
+# (kibana.conf, …). No ssl_certificate lines needed: the agent makes a self-signed
+# certificate for every server_name (covering its subdomains too) and nginx picks it by
+# the requested name. Saving a file here reloads nginx by itself.
 #
-# Built from connector/${name}/ as the context:
-#   Docker/Dockerfile   this file
-#   bin/*.sh            the connect steps, installed into /usr/local/bin
-#   nginx/              your own config, mounted at run time (never baked in)
-#   openvpn/            your .ovpn config, mounted at run time (never baked in)
-#
-# microsocks is PID 1, so the SOCKS5 port is up whether or not the VPN is. nginx runs
-# in the same network namespace, so it can proxy to hosts that only exist behind the
-# tunnel. The steps are separate scripts, run by MulVCM or by hand:
-#
-#   docker exec ${name} start.sh     put the .ovpn in place
-#   docker exec ${name} run.sh       connect
-#   docker exec ${name} set-otp.sh   the same, with a one-time code
-#
+# server {
+#     listen 443 ssl;
+#     server_name kibana.example.com;
+#     location / {
+#         proxy_pass http://10.0.0.5:5601;
+#         proxy_set_header Host $host;
+#     }
+# }
+`;
+
+/** Docker/entrypoint.sh — the same for every type; the agent reads the type from the .json. */
+function entrypoint(name: string): string {
+  return `#!/bin/sh
+# ${name} — the container's command, run under tini (which reaps orphans).
 # Generated by MulVCM: saving this connection in the VPNs tab overwrites this file.
-FROM docker.io/library/debian:12-slim AS microsocks
-RUN apt-get update \\
- && apt-get install -y --no-install-recommends ca-certificates git build-essential \\
- && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth 1 https://github.com/rofl0r/microsocks.git /src/microsocks \\
- && make -C /src/microsocks \\
- && make -C /src/microsocks install
+#
+# mulvcm-agent does the work: microsocks, nginx, the VPN client, the API on :${AGENT_PORT}.
+# Anything given as the command runs instead of it, for debugging:
+#
+#   docker run --rm -it --entrypoint /usr/local/bin/entrypoint.sh <image> sh
+set -e
 
-FROM docker.io/library/debian:12-slim
-RUN apt-get update \\
- && apt-get install -y --no-install-recommends \\
-      openvpn nginx iproute2 iptables iputils-ping dnsutils procps curl ca-certificates tini \\
- && rm -rf /var/lib/apt/lists/*
-COPY --from=microsocks /usr/local/bin/microsocks /usr/local/bin/microsocks
-COPY bin/ /usr/local/bin/
-# strip CRLF in case the files were edited on Windows, then make them runnable
-RUN sed -i 's/\\r$//' /usr/local/bin/*.sh && chmod +x /usr/local/bin/*.sh
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
-`;
-}
-
-function startScriptOvpn(name: string): string {
-  return `#!/bin/sh
-# Put ${name}'s OpenVPN config in place. Drop one .ovpn in connector/${name}/openvpn/
-# (mounted read-only on /etc/openvpn/mulvcm) or point OVPN_CONFIG at a path.
-# 0 ready · 1 no config
-set -eu
-
-STATE="\${OC_STATE_DIR:-/var/lib/vpn}"
-mkdir -p "$STATE"
-
-src="\${OVPN_CONFIG:-}"
-[ -n "$src" ] || src="$(ls /etc/openvpn/mulvcm/*.ovpn /etc/openvpn/mulvcm/*.conf 2>/dev/null | head -n 1 || true)"
-if [ ! -f "\${src:-}" ]; then
-  echo "${name}: no .ovpn in connector/${name}/openvpn/ (or set OVPN_CONFIG)" >&2
-  exit 1
-fi
-cp "$src" "$STATE/client.ovpn"
-
-# the compose service maps /dev/net/tun in; this is the fallback when it did not
-if [ ! -c /dev/net/tun ]; then
-  mkdir -p /dev/net 2>/dev/null || true
-  mknod /dev/net/tun c 10 200 2>/dev/null || echo "${name}: no /dev/net/tun — map it into the container" >&2
-fi
-echo "${name}: config $src"
-`;
-}
-
-function runScriptOvpn(name: string): string {
-  return `#!/bin/sh
-# Connect ${name} with openvpn. A code as $1 goes next to the password (manual OTP),
-# which is what a server with a token expects; OVPN_OTP_MANUAL=0 sends it on its own
-# line instead, for a server that asks a separate challenge.
-# 0 up · 10 needs a one-time code · 1 failed
-set -eu
-
-STATE="\${OC_STATE_DIR:-/var/lib/vpn}"
-AUTH="$STATE/auth"
-LOG="$STATE/openvpn.log"
-CONF="$STATE/client.ovpn"
-CODE="\${1:-}"
-[ -f "$CONF" ] || { echo "${name}: no config — run start.sh" >&2; exit 1; }
-
-if pgrep -x openvpn >/dev/null; then echo "${name}: already connected"; exit 0; fi
-if [ -z "$CODE" ] && [ "\${OC_HAS_OTP:-1}" != "0" ]; then
-  echo "${name}: a one-time code is needed"
-  exit 10
+if [ "$#" -gt 0 ] && [ "$1" != run ]; then
+  exec "$@"
 fi
 
-# openvpn reads the credentials from a file, so they never show up in a process list
-umask 077
-if [ -n "$CODE" ] && [ "\${OVPN_OTP_MANUAL:-1}" = "0" ]; then
-  printf '%s\\n%s\\n%s\\n' "\${OC_USER:-}" "\${OC_PASSWORD:-}" "$CODE" > "$AUTH"
-else
-  printf '%s\\n%s\\n' "\${OC_USER:-}" "\${OC_PASSWORD:-}$CODE" > "$AUTH"
+# nginx serves :443 with the certificate MulVCM makes for all connectors (certs/)
+if [ ! -f ${CERT_MOUNT}/mulvcm.crt ]; then
+  echo "entrypoint: no ${CERT_MOUNT}/mulvcm.crt (certs/ of MulVCM's workspace); nginx will not start until MulVCM has made one" >&2
 fi
 
-echo "${name}: connecting as \${OC_USER:-<no user>}"
-: > "$LOG"
-# shellcheck disable=SC2086
-openvpn --config "$CONF" --auth-user-pass "$AUTH" --auth-nocache \\
-  --log-append "$LOG" \${OC_EXTRA_ARGS:-} &
-
-# openvpn needs a moment to exist, so wait first and check the log after
-i=0
-while [ "$i" -lt 45 ]; do
-  sleep 1
-  grep -q "Initialization Sequence Completed" "$LOG" && break
-  i=$((i + 1))
-  pgrep -x openvpn >/dev/null || break
-done
-# a one-time code is good once, so the file goes away with it
-if [ -n "$CODE" ]; then rm -f "$AUTH"; fi
-
-if ! grep -q "Initialization Sequence Completed" "$LOG"; then
-  tail -n 5 "$LOG" >&2
-  exit 1
+if [ ! -f ${CONN_MOUNT} ]; then
+  echo "entrypoint: ${CONN_MOUNT} is not mounted; the agent waits for MulVCM to send the connection" >&2
 fi
 
-ip="$(ip -4 -o addr show dev tun0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true)"
-echo "Connected as \${ip:-tun0}"   # MulVCM reads the address from this line
+exec /usr/local/bin/mulvcm-agent run
 `;
 }
 
-function envTextOvpn(name: string, label: string, v: ConnectorInput, container: string, socksPort: number, httpPort: number): string {
-  const q = (s: string | undefined) => (s && /[\s#"']/.test(s) ? JSON.stringify(s) : (s ?? ""));
-  return `# ${name} — credentials for this OpenVPN connection.
-# Read by MulVCM (VPNs tab) and by the scripts in connector/${name}/bin/.
-# Mode 600. This file is the source of truth: edit it here or in the VPNs tab.
-# the name as you typed it; MulVCM shows this, the files and the image use ${name}
-OC_NAME=${q(label)}
-VPN_TYPE=openvpn
-# where the tunnel goes — informational: the .ovpn's own "remote" is what openvpn uses
-OC_SERVER=${q(v.server)}
-OC_CONTAINER=${q(container)}
-OC_USER=${q(v.user)}
-OC_PASSWORD=${q(v.password)}
-# 1 = the server asks for a one-time code: a human answers it in MulVCM, and the
-# container never connects by itself. 0 = the tunnel comes up at container start
-# using OC_PASSWORD, so plain \`compose up\` is enough.
-OC_HAS_OTP=${v.hasOtp === false ? "0" : "1"}
-# host port this connection's SOCKS5 proxy is published on
-OC_SOCKS_PORT=${socksPort}
-# host port the connector's nginx is published on (config in connector/${name}/nginx/)
-OC_HTTP_PORT=${httpPort}
-# --- filled in later -------------------------------------------------------
-# the .ovpn to use; empty = the first one in connector/${name}/openvpn/
-OVPN_CONFIG=
-# 1 = manual OTP: the code goes next to the password (pw123456), one attempt, no retry.
-# 0 = the code goes on its own line, for a server that asks a separate challenge.
-OVPN_OTP_MANUAL=${v.manualOtp === false ? "0" : "1"}
-# extra openvpn flags, e.g. "--data-ciphers AES-256-GCM --verb 4"
-OC_EXTRA_ARGS=
-`;
-}
-
-function envTextOc(name: string, label: string, v: ConnectorInput, container: string, socksPort: number, httpPort: number): string {
-  const q = (s: string | undefined) => (s && /[\s#"']/.test(s) ? JSON.stringify(s) : (s ?? ""));
-  return `# ${name} — credentials for this connection.
-# Read by MulVCM (VPNs tab) and by connector/${name}/start.sh inside the container.
-# Mode 600. This file is the source of truth: edit it here or in the VPNs tab, and
-# MulVCM writes OC_SERVERCERT back into it when you trust a certificate.
-# the name as you typed it; MulVCM shows this, the files and the image use ${name}
-OC_NAME=${q(label)}
-OC_SERVER=${q(v.server)}
-# anyconnect | gp | nc | pulse | f5 | fortinet | array
-OC_PROTOCOL=${q(v.protocol) || "anyconnect"}
-OC_CONTAINER=${q(container)}
-OC_USER=${q(v.user)}
-OC_PASSWORD=${q(v.password)}
-# 1 = the server asks for a one-time code: a human answers it in MulVCM, and the
-# container never logs in by itself. 0 = start.sh dials the VPN at container start
-# using OC_PASSWORD, so plain \`compose up\` is enough.
-OC_HAS_OTP=${v.hasOtp === false ? "0" : "1"}
-# host port this connection's SOCKS5 proxy is published on
-OC_SOCKS_PORT=${socksPort}
-# host port the connector's nginx is published on (config in connector/${name}/nginx/)
-OC_HTTP_PORT=${httpPort}
-# --- filled in later -------------------------------------------------------
-# auth group, when the server asks for one
-OC_AUTHGROUP=
-# pinned server certificate; written when you press "Trust & pin", clear to re-ask
-OC_SERVERCERT=
-# extra openconnect flags, e.g. "--useragent=AnyConnect --no-dtls"
-OC_EXTRA_ARGS=
-# 1 = -v protocol debug in the session log
-OC_VERBOSE=0
-`;
-}
-
-function serviceBlock(c: Conn): string {
-  // An OTP connection cannot log in unattended, so a restart policy would only spin
-  // the container against a server that is going to ask for a code nobody is typing.
-  const restart = c.hasOtp ? '"no"' : "unless-stopped";
-  return `  ${c.name}:
-    build:
-      context: ./${CONNECTOR_DIR}/${c.name}
-      dockerfile: Docker/Dockerfile
-    image: mulvcm/${c.name.toLowerCase()}:local
-    container_name: ${c.container}
-    env_file: ./${CREDS_DIR}/${c.name}.env
-    cap_add: [NET_ADMIN]
-    devices: ["/dev/net/tun:/dev/net/tun"]
-    volumes:
-      # your own nginx config; MulVCM never writes in here
-      - ./${CONNECTOR_DIR}/${c.name}/nginx:/etc/nginx/conf.d:ro${
-        c.type === "openvpn"
-          ? `
-      # the .ovpn you were handed; start.sh copies the first one it finds
-      - ./${CONNECTOR_DIR}/${c.name}/openvpn:/etc/openvpn/mulvcm:ro`
-          : ""
-      }
-    ports:
-      - "${c.socksPort}:1080"   # SOCKS5 into this VPN
-      - "${c.httpPort}:80"      # nginx, same netns as the tunnel
-    restart: ${restart}
-`;
-}
-
-// --------------------------------------------------------- the set of connections
+// --------------------------------------------------------------------- compose
 
 interface Conn {
   name: string;
@@ -463,36 +295,176 @@ interface Conn {
   container: string;
   socksPort: number;
   httpPort: number;
+  /** the user's own port lines; replaces the httpPort mapping when set */
+  publish?: string[];
+  /** 0 = no node-terminal */
+  terminalPort: number;
   hasOtp: boolean;
+  /** codes come from otp.secret, so it can log in unattended */
+  otpSecret: boolean;
 }
 
-/** Every creds/*.env that describes a connection. */
+/** Every creds/*.json that describes a connection. */
 function connections(): Conn[] {
-  let files: string[];
-  try {
-    files = fsSync.readdirSync(resolveSafe(CREDS_DIR));
-  } catch {
-    return [];
-  }
-  const out: Conn[] = [];
-  for (const f of files.sort()) {
-    if (!f.endsWith(".env")) continue;
-    const name = f.slice(0, -4);
-    const env = readEnvSync(`${CREDS_DIR}/${f}`);
-    if (!("OC_SERVER" in env)) continue;
-    out.push({
-      name,
-      type: env.VPN_TYPE === "openvpn" ? "openvpn" : "openconnect",
-      container: env.OC_CONTAINER || defaultContainer(name),
-      socksPort: Number(env.OC_SOCKS_PORT) || 0,
-      httpPort: Number(env.OC_HTTP_PORT) || 0,
-      hasOtp: env.OC_HAS_OTP !== "0",
-    });
-  }
-  return out;
+  return listConns().map(({ slug, conn }) => ({
+    name: slug,
+    type: conn.type,
+    container: conn.container || defaultContainer(slug),
+    socksPort: PROXY_TUN ? conn.ports.socks ?? 0 : 0,
+    httpPort: conn.ports.http,
+    publish: conn.ports.publish,
+    terminalPort: TERMINALS && conn.terminal ? conn.ports.terminal ?? 0 : 0,
+    hasOtp: conn.otp.enabled,
+    otpSecret: !!conn.otp.secret,
+  }));
 }
 
-/** Lowest free host port at or above the base, counting what the other .envs took. */
+function serviceBlock(c: Conn): string {
+  // An OTP connection without a secret cannot log in unattended, so a restart policy
+  // would only spin the container against a server asking for a code nobody is typing.
+  const restart = c.hasOtp && !c.otpSecret ? '"no"' : "unless-stopped";
+  const sysctls = [
+    // wg-quick sets this for a full tunnel (AllowedIPs 0.0.0.0/0), and /proc/sys is
+    // read-only inside a container, so compose sets it instead
+    ...(c.type === "wireguard" ? ["net.ipv4.conf.all.src_valid_mark=1"] : []),
+    // node-terminal's shells may ping without raw sockets (podman gives none)
+    ...(c.terminalPort ? ["net.ipv4.ping_group_range=0 2147483647"] : []),
+  ];
+  const block = `  ${c.name}:
+    build:
+      context: ./${CONNECTOR_DIR}/${c.name}
+      dockerfile: Docker/Dockerfile
+    # never published, so no image name: built on every up, unchanged layers from cache
+    pull_policy: build
+    container_name: ${c.container}
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    volumes:
+      # the connection: settings, credentials and the agent's token (MulVCM writes it)
+      - ./${CREDS_DIR}/${c.name}.json:${CONN_MOUNT}:ro
+      # nginx's certificate, the same for every connector (MulVCM renews it)
+      - ./${CERTS_DIR}:${CERT_MOUNT}:ro
+      # your own nginx config; MulVCM never writes in here
+      - ./${CONNECTOR_DIR}/${c.name}/nginx:/etc/nginx/conf.d:ro${
+        c.type === "openvpn"
+          ? `
+      # the .ovpn you were handed (conf/connect.ovpn)
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+          : c.type === "wireguard"
+            ? `
+      # the wg .conf you were handed (conf/connect.conf)
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+            : ""
+      }${sysctls.length ? `\n    sysctls:\n${sysctls.map((x) => `      - ${x}`).join("\n")}` : ""}
+${
+      PROXY_TUN
+        ? `    # DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION: one network for every
+    # connector and MulVCM, which talks to the agent (:${AGENT_PORT}) over it
+    networks: [${AGENT_NETWORK}]
+    ports:
+      - "${c.socksPort}:1080"   # SOCKS5 into this VPN${c.publish ? "" : `
+      - "${c.httpPort}:443"     # nginx (https), same netns as the tunnel`}`
+        : `    # a network of its own: no other connector can reach this one
+    networks: [${isolatedNet(c.name)}]
+    ports:${
+            c.publish
+              ? ""
+              : `
+      # nginx (https), same netns as the tunnel; this machine only, so no other
+      # connector reaches it through a host address
+      - "127.0.0.1:${c.httpPort}:443"`
+          }`
+    }${
+      c.publish?.length
+        ? `
+      # the connection's own list (ports.publish in its .json; nginx listens on 443)${c.publish.map((p) => `
+      - "${p}"`).join("")}`
+        : ""
+    }${
+        c.terminalPort
+          ? `
+      # DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS: shells inside this VPN; this machine only
+      - "127.0.0.1:${c.terminalPort}:${TERMINAL_PORT}"`
+          : ""
+      }
+    restart: ${restart}
+`;
+  // an empty ports.publish (and no terminal) leaves "ports:" with nothing under it: null
+  return block.replace(/\n    ports:\n(?! {6})/, "\n    ports: []\n");
+}
+
+/**
+ * DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS only: web-terminal, the browser side of the node-terminals (it
+ * holds no shells itself). MulVCM starts it at its own start and removes it when the
+ * switch is off again.
+ */
+const WEB_TERMINAL_SERVICE = `  # DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS=true on MulVCM: the browser terminal for the
+  # node-terminals in every connector. MulVCM starts it; unset the variable to remove it.
+  web-terminal:
+    image: ${WEB_TERMINAL_IMAGE}
+    container_name: ${WEB_TERMINAL_CONTAINER}
+    ports:
+      # this machine only; https with a certificate it makes on first start
+      - "127.0.0.1:${WEB_TERMINAL_PORT}:8080"
+    volumes:
+      - web-terminal-data:/data
+    restart: unless-stopped
+`;
+
+/** compose key and network name of a connector's own network */
+function isolatedNet(name: string): string {
+  return `mulvcm-${name.toLowerCase()}`;
+}
+
+/**
+ * Not external, so this file comes up on its own (no MulVCM, no network made before).
+ * Isolated: one network per connector; isolate=strict makes podman drop traffic between
+ * it and every other network (Docker keeps bridge networks apart anyway).
+ */
+function networksBlock(conns: Conn[]): string {
+  if (PROXY_TUN) {
+    return `# DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION: the connectors' shared network;
+# MulVCM joins it to reach each agent
+networks:
+  ${AGENT_NETWORK}:
+    name: ${AGENT_NETWORK}
+`;
+  }
+  if (!conns.length) return "";
+  return `# one network per connector, so no VPN can reach another
+networks:
+${conns
+  .map(
+    (c) => `  ${isolatedNet(c.name)}:
+    name: ${isolatedNet(c.name)}
+    driver_opts:
+      isolate: "strict"
+`,
+  )
+  .join("")}`;
+}
+
+/**
+ * sha256 of every default.conf MulVCM has shipped; a file with one of these was never
+ * edited. Add the old hash here whenever NGINX_DEFAULT changes.
+ */
+const STOCK_DEFAULT_HASHES = new Set([
+  // 443, certificate made by the connector's entrypoint
+  "7ee49ea7314e2f5dd3081fd398c0db336a3dcfe6ee31bb6fc66fee5c573b28dc",
+  // shared certs/ certificate, before the per-domain example
+  "87ee281615a2936f31734493e7a8ff3adec53d01ba5e0ec6c50b71a953e8e51f",
+  // per-domain example under /etc/letsencrypt/live
+  "82f38999133df736a5d5b332d83225433b5251a0bf6c9dbdcf1ecea197e245ab",
+  // per-domain example with ssl_certificate lines under /tmp/mulvcm-certs
+  "cd64559b0ec9861cad82acc95d088c66af67becf48716ba943ed13759c75c96a",
+]);
+
+function isStockDefault(content: Buffer): boolean {
+  const h = createHash("sha256").update(content).digest("hex");
+  return h === createHash("sha256").update(NGINX_DEFAULT).digest("hex") || STOCK_DEFAULT_HASHES.has(h);
+}
+
+/** Lowest free host port at or above the base, counting what the other connections took. */
 function freePort(taken: number[], base: number): number {
   const used = new Set(taken.filter(Boolean));
   let p = base;
@@ -502,36 +474,44 @@ function freePort(taken: number[], base: number): number {
 
 /**
  * Rewrite docker-compose.yml from the connections that exist right now, so a deleted
- * .env drops its service and an edited one updates in place.
+ * .json drops its service and an edited one updates in place.
  */
 export async function regenerateCompose(): Promise<string> {
+  // the services mount conf/ and creds/<name>.json, so older layouts move first
+  await migrateEnvCreds();
+  await migrateAllLegacyConf();
   const conns = connections();
-  // a .env written before ports were tracked still gets a stable slot here
+  // a connection written before ports were tracked still gets a stable slot here
   for (const [field, base] of [
-    ["socksPort", SOCKS_PORT_BASE],
+    ...(PROXY_TUN ? [["socksPort", SOCKS_PORT_BASE]] : []),
     ["httpPort", HTTP_PORT_BASE],
   ] as [keyof Pick<Conn, "socksPort" | "httpPort">, number][]) {
-    const used = new Set(conns.map((c) => c[field]).filter(Boolean));
+    // own port lists hold host ports too
+    const used = new Set([...conns.map((c) => c[field]), ...heldByOthers()].filter(Boolean));
     let next = base;
     for (const c of conns) {
-      if (c[field]) continue;
+      if (c[field] || (field === "httpPort" && c.publish)) continue;
       while (used.has(next)) next++;
       c[field] = next;
       used.add(next);
     }
   }
-  const body = conns.length ? conns.map(serviceBlock).join("\n") : "  # no connections yet — create one in MulVCM → VPNs\n";
+  const body =
+    (conns.length ? conns.map(serviceBlock).join("\n") : "  # no connections yet — create one in MulVCM → VPNs\n") +
+    (TERMINALS ? `\n${WEB_TERMINAL_SERVICE}` : "");
   await writeText(
     COMPOSE_FILE,
-    `# Generated by MulVCM from creds/*.env — one service per connection in the VPNs tab.
-# Saving a connection rewrites this file, so change the connection (or its .env)
+    `# Generated by MulVCM from creds/*.json — one service per connection in the VPNs tab.
+# Saving a connection rewrites this file, so change the connection (or its .json)
 # rather than editing here.
 #
-#   docker compose up -d --build <name>
-name: mulvcm-connections
+#   docker compose up -d            (every connector is rebuilt; the cache makes it quick)
+#   docker compose up -d <name>
+name: ${COMPOSE_PROJECT}
 
 services:
-${body}`,
+${body}
+${networksBlock(conns)}${TERMINALS ? "\nvolumes:\n  web-terminal-data:\n" : ""}`,
   );
   return COMPOSE_FILE;
 }
@@ -541,37 +521,70 @@ ${body}`,
 /**
  * Rewrite a connector folder from scratch. Everything MulVCM generates is replaced,
  * and anything else that was dropped in there is removed — the folder is output, not
- * a place to keep things. The one exception is nginx/, which holds configuration no
- * generator could guess and is mounted into the container as it is.
- *
- * creds/<name>.env is never rewritten this way: it is edited key by key, so the rest
- * of the file (and anything added to it) survives.
+ * a place to keep things. The exceptions are KEEP_DIRS: nginx/ and conf/ hold
+ * configuration no generator could guess and are mounted into the container as they are.
  */
-async function writeTemplates(name: string, type: VpnType): Promise<string[]> {
+async function writeTemplates(name: string, container: string, type: VpnType): Promise<string[]> {
   const dir = `${CONNECTOR_DIR}/${name}`;
   const abs = resolveSafe(dir);
+  await migrateLegacyConf(name);
   for (const entry of await fs.readdir(abs).catch(() => [] as string[])) {
     if (KEEP_DIRS.includes(entry)) continue;
     await fs.rm(`${abs}/${entry}`, { recursive: true, force: true });
   }
-  const ovpn = type === "openvpn";
-  const files: Record<string, string> = {
-    "Docker/Dockerfile": ovpn ? dockerfileOvpn(name) : dockerfileOc(name),
-    "bin/entrypoint.sh": entrypointScript(name),
-    "bin/start.sh": ovpn ? startScriptOvpn(name) : startScriptOc(name),
-    "bin/run.sh": ovpn ? runScriptOvpn(name) : runScriptOc(name),
-    "bin/set-otp.sh": setOtpScript(name, ovpn ? "openvpn" : "openconnect"),
-  };
-  for (const [f, text] of Object.entries(files)) {
-    await writeText(`${dir}/${f}`, text);
-    if (f.endsWith(".sh")) await fs.chmod(resolveSafe(`${dir}/${f}`), 0o755);
+  await writeText(`${dir}/Docker/Dockerfile`, dockerfile(name, container, type));
+  await writeText(`${dir}/Docker/entrypoint.sh`, entrypoint(name));
+  await fs.chmod(`${abs}/Docker/entrypoint.sh`, 0o755);
+  // the mounts need the folders to exist, and podman will not create them; only the
+  // ones this type mounts, so a wireguard connector has no openvpn folder and so on
+  // nginx/ is yours. default.conf is written into a new nginx/, and rewritten only
+  // while it is still byte for byte a default MulVCM wrote (so it follows the
+  // template); edited or deleted, it is left alone for good
+  const fresh = !(await fs.stat(`${abs}/nginx`).catch(() => null));
+  await mkdirOwned(`${abs}/nginx`);
+  const current = await fs.readFile(`${abs}/nginx/default.conf`).catch(() => null);
+  if (fresh || (current && isStockDefault(current))) {
+    if (!current || !current.equals(Buffer.from(NGINX_DEFAULT))) await writeText(`${dir}/nginx/default.conf`, NGINX_DEFAULT);
   }
-  // the mounts need the folders to exist, and podman will not create them
-  for (const keep of KEEP_DIRS) await fs.mkdir(`${abs}/${keep}`, { recursive: true });
-  return Object.keys(files).map((f) => `${dir}/${f}`);
+  // nginx's certificate is shared: make it now if certs/ lost it since MulVCM started
+  if (!(await fs.stat(resolveSafe(`${CERTS_DIR}/${CERT_FILE}`)).catch(() => null))) await renewCert();
+  if (type !== "openconnect") await mkdirOwned(`${abs}/${CONF_DIR}`);
+  return [`${dir}/Docker/Dockerfile`, `${dir}/Docker/entrypoint.sh`];
 }
 
-const OVPN_DIR = "openvpn";
+/**
+ * Before conf/, a connector kept its config in openvpn/ (any *.ovpn or *.conf) or
+ * wireguard/ (*.conf). Move every file there into conf/ — the config itself as
+ * connect.ovpn / connect.conf — and drop the folder once it is empty. Nothing is
+ * overwritten: a name already taken in conf/ leaves that file where it is.
+ */
+const LEGACY_CONF: [dir: string, config: RegExp, target: string][] = [
+  ["openvpn", /\.(ovpn|conf)$/i, "connect.ovpn"],
+  ["wireguard", /\.conf$/i, "connect.conf"],
+];
+
+export async function migrateLegacyConf(name: string): Promise<void> {
+  const base = resolveSafe(`${CONNECTOR_DIR}/${name}`);
+  for (const [dir, config, target] of LEGACY_CONF) {
+    const old = `${base}/${dir}`;
+    const entries = await fs.readdir(old).catch(() => null);
+    if (!entries) continue;
+    const main = entries.find((f) => config.test(f));
+    for (const f of entries) {
+      const dest = `${base}/${CONF_DIR}/${f === main ? target : f}`;
+      if (await fs.stat(dest).catch(() => null)) continue;
+      await mkdirOwned(`${base}/${CONF_DIR}`);
+      await fs.rename(`${old}/${f}`, dest);
+    }
+    await fs.rmdir(old).catch(() => {}); // only goes when empty
+  }
+}
+
+/** Every connector folder, moved off openvpn/ and wireguard/ — run once at start. */
+export async function migrateAllLegacyConf(): Promise<void> {
+  const entries = await fs.readdir(resolveSafe(CONNECTOR_DIR)).catch(() => [] as string[]);
+  for (const name of entries) await migrateLegacyConf(name).catch(() => {});
+}
 
 /** Lines only an OpenVPN config has, used to tell a config from base64 of one. */
 function looksLikeConfig(text: string): boolean {
@@ -594,20 +607,117 @@ export function normalizeOvpnConfig(text: string): string {
   return decoded.replace(/\r\n/g, "\n").trim();
 }
 
-/** Save a config into connector/<name>/openvpn/client.ovpn, mode 600, kept on save. */
+/**
+ * Save a config into the .ovpn the connector already uses, else conf/connect.ovpn;
+ * mode 600, kept on save.
+ */
 export async function writeOvpnConfig(name: string, text: string): Promise<string> {
-  const rel = `${CONNECTOR_DIR}/${name}/${OVPN_DIR}/client.ovpn`;
+  const rel = configFileOf(name, "openvpn") || `${CONNECTOR_DIR}/${name}/${CONF_DIR}/connect.ovpn`;
   await writeText(rel, `${normalizeOvpnConfig(text)}\n`);
   return rel;
 }
 
-/** true when a connector already has a config in its openvpn/ folder. */
+/**
+ * The config a connector of this type actually uses: the first *.ovpn (openvpn) or
+ * *.conf (wireguard) in conf/, the same file the agent picks. "" when there is none.
+ */
+export function configFileOf(name: string, type: VpnType): string {
+  if (type === "openconnect") return "";
+  const ext = type === "openvpn" ? /\.ovpn$/i : /\.conf$/i;
+  try {
+    const f = fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).sort().find((e) => ext.test(e));
+    return f ? `${CONNECTOR_DIR}/${name}/${CONF_DIR}/${f}` : "";
+  } catch {
+    return "";
+  }
+}
+
+/** true when a connector already has a .ovpn in its conf/ folder. */
 export function hasOvpnConfig(name: string): boolean {
   try {
-    return fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${OVPN_DIR}`)).some((f) => /\.(ovpn|conf)$/i.test(f));
+    return fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).some((f) => /\.ovpn$/i.test(f));
   } catch {
     return false;
   }
+}
+
+/**
+ * A TOTP seed as quick-gotp wants it: base32, upper case, no spaces or padding. Takes the
+ * seed itself or the otpauth:// link a QR code holds. Throws before anything is written.
+ */
+export function normalizeOtpSecret(text: string): string {
+  let v = text.trim();
+  if (/^otpauth:\/\//i.test(v)) {
+    try {
+      v = new URL(v).searchParams.get("secret") ?? "";
+    } catch {
+      v = "";
+    }
+  }
+  v = v.replace(/[\s-]+/g, "").replace(/=+$/, "").toUpperCase();
+  if (v.length < 16 || !/^[A-Z2-7]+$/.test(v)) {
+    throw new HttpError(400, "OTP secret must be a base32 TOTP seed (A-Z, 2-7, at least 16 chars) or an otpauth:// link");
+  }
+  return v;
+}
+
+/** A wg-quick config has an [Interface] with a PrivateKey and at least one [Peer]. */
+function looksLikeWgConfig(text: string): boolean {
+  return /^\s*\[Interface\]/im.test(text) && /^\s*PrivateKey\s*=/im.test(text) && /^\s*\[Peer\]/im.test(text);
+}
+
+/**
+ * The wg .conf as it should be written: the config itself or base64 of it, like the
+ * .ovpn. Throws on anything else, checked before any file is written.
+ */
+export function normalizeWgConfig(text: string): string {
+  const body = text.replace(/\r\n/g, "\n").trim();
+  if (looksLikeWgConfig(body)) return body;
+  const packed = body.replace(/\s+/g, "");
+  const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(packed) ? Buffer.from(packed, "base64").toString("utf8") : "";
+  if (!looksLikeWgConfig(decoded)) {
+    throw new HttpError(400, "that is neither a WireGuard config nor base64 of one (needs [Interface] with PrivateKey and a [Peer])");
+  }
+  return decoded.replace(/\r\n/g, "\n").trim();
+}
+
+/**
+ * Save a config into the .conf the connector already uses, else conf/connect.conf;
+ * mode 600, kept on save.
+ */
+export async function writeWgConfig(name: string, text: string): Promise<string> {
+  const rel = configFileOf(name, "wireguard") || `${CONNECTOR_DIR}/${name}/${CONF_DIR}/connect.conf`;
+  await writeText(rel, `${normalizeWgConfig(text)}\n`);
+  return rel;
+}
+
+/** true when a connector already has a .conf in its conf/ folder. */
+export function hasWgConfig(name: string): boolean {
+  try {
+    return fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).some((f) => /\.conf$/i.test(f));
+  } catch {
+    return false;
+  }
+}
+
+/** VPN type from a form; anything unknown is openconnect. */
+function vpnType(v: string | undefined): VpnType {
+  return v === "openvpn" || v === "wireguard" ? v : "openconnect";
+}
+
+/** Checks that need no disk: a bad config or secret stops a save before any write. */
+function validate(type: VpnType, input: ConnectorInput): string {
+  if (type === "openvpn" && input.ovpnConfig?.trim()) normalizeOvpnConfig(input.ovpnConfig);
+  if (type === "wireguard" && input.wgConfig?.trim()) normalizeWgConfig(input.wgConfig);
+  // a secret only counts while OTP is on
+  return input.hasOtp !== false && input.otpSecret?.trim() ? normalizeOtpSecret(input.otpSecret) : "";
+}
+
+/** Save a config handed in through the form, into the file the connector uses. */
+async function writeConfig(name: string, type: VpnType, input: ConnectorInput): Promise<string[]> {
+  if (type === "openvpn" && input.ovpnConfig?.trim()) return [await writeOvpnConfig(name, input.ovpnConfig)];
+  if (type === "wireguard" && input.wgConfig?.trim()) return [await writeWgConfig(name, input.wgConfig)];
+  return [];
 }
 
 export async function createConnector(store: ProfileStore, input: ConnectorInput): Promise<ConnectorResult> {
@@ -617,109 +727,165 @@ export async function createConnector(store: ProfileStore, input: ConnectorInput
   }
   // everything on disk and in docker uses the lowercase form; the typed one is kept
   const name = slugify(label);
-  const type: VpnType = input.type === "openvpn" ? "openvpn" : "openconnect";
+  const type = vpnType(input.type);
+  const otpSecret = validate(type, input);
   const container = String(input.container ?? "").trim() || defaultContainer(label);
   const dir = `${CONNECTOR_DIR}/${name}`;
-  const envFile = `${CREDS_DIR}/${name}.env`;
-  // a .env written before the lowercase rule can still be named Corp.env: it owns the
+  const connFile = connRel(name);
+  const existing = listConns();
+  // a file written before the lowercase rule can still be named Corp.json: it owns the
   // same image, so it is the same connection
-  const clash = connections().find((c) => c.name.toLowerCase() === name);
-  if (clash) throw new HttpError(409, `${CREDS_DIR}/${clash.name}.env already describes "${name}" — names are case-insensitive`);
+  const clash = existing.find((c) => c.slug.toLowerCase() === name);
+  if (clash) throw new HttpError(409, `${clash.rel} already describes "${name}" — names are case-insensitive`);
   if (await fs.stat(resolveSafe(dir)).catch(() => null)) throw new HttpError(409, `${dir} already exists`);
-  if (await fs.stat(resolveSafe(envFile)).catch(() => null)) throw new HttpError(409, `${envFile} already exists`);
 
-  // a config that is neither a .ovpn nor base64 of one stops the create here, with no
-  // half-written connector left behind
-  if (type === "openvpn" && input.ovpnConfig?.trim()) normalizeOvpnConfig(input.ovpnConfig);
+  const publish = Array.isArray(input.publish) ? await checkPublish(input.publish) : undefined;
+  const conn: ConnFile = {
+    name: label,
+    type,
+    container,
+    ports: {
+      ...(PROXY_TUN ? { socks: freePort(existing.map((c) => c.conn.ports.socks ?? 0), SOCKS_PORT_BASE) } : {}),
+      // MulVCM's port only without a list of the user's own
+      http: publish ? 0 : freePort(heldByOthers(), HTTP_PORT_BASE),
+      ...(TERMINALS ? { terminal: freePort(existing.map((c) => c.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE) } : {}),
+      ...(publish ? { publish } : {}),
+    },
+    auth: { user: String(input.user ?? "").trim(), password: String(input.password ?? "") },
+    otp: { enabled: input.hasOtp !== false, secret: otpSecret, manual: input.manualOtp !== false },
+    openconnect: { server: String(input.server ?? "").trim(), protocol: String(input.protocol ?? "").trim() || "anyconnect" },
+    agent: { token: newAgentToken() },
+  };
+  const files = await writeTemplates(name, container, type);
+  const saved = await writeConn(connFile, conn);
+  files.push(...(await writeConfig(name, type, input)));
+  files.push(connFile, await regenerateCompose());
 
-  const existingConns = connections();
-  const socksPort = freePort(existingConns.map((c) => c.socksPort), SOCKS_PORT_BASE);
-  const httpPort = freePort(existingConns.map((c) => c.httpPort), HTTP_PORT_BASE);
-  const files = await writeTemplates(name, type);
-  const env = type === "openvpn" ? envTextOvpn : envTextOc;
-  await writeText(envFile, env(name, label, input, container, socksPort, httpPort));
-  if (type === "openvpn" && input.ovpnConfig?.trim()) files.push(await writeOvpnConfig(name, input.ovpnConfig));
-  files.push(envFile, await regenerateCompose());
+  // the .json is the source of truth; the profile only points at it
+  const linked = store.list().find((p) => p.connFile === connFile);
+  // an OTP connection without a secret must never restart on its own: a retry just
+  // meets another code prompt with nobody there to answer it
+  const autoRestart = !saved.otp.enabled || !!saved.otp.secret;
+  const profile = linked ?? store.create({ name: label, type, container, connFile, autoRestart, manualOtp: input.manualOtp !== false });
+  if (linked) store.update(linked.id, { autoRestart });
 
-  // the .env is the source of truth; the profile only points at it
-  const existing = store.list().find((p) => p.envFile === envFile);
-  // an OTP connection must never restart on its own: a retry just meets another
-  // code prompt with nobody there to answer it
-  const autoRestart = input.hasOtp === false;
-  const profile = existing ?? store.create({ name: label, type, container, envFile, autoRestart, manualOtp: input.manualOtp !== false });
-  if (existing) store.update(existing.id, { autoRestart });
-
-  return { name, label, type, container, dir, envFile, socksPort, httpPort, files, profileId: profile.id };
+  return { name, label, type, container, dir, connFile, socksPort: saved.ports.socks ?? 0, httpPort: saved.ports.http, publish: saved.ports.publish, files, profileId: profile.id };
 }
 
-/** Form fields MulVCM pushes back into a connection's .env when it is edited. */
-const EDITABLE = [
-  ["type", "VPN_TYPE"],
-  ["server", "OC_SERVER"],
-  ["protocol", "OC_PROTOCOL"],
-  ["container", "OC_CONTAINER"],
-  ["user", "OC_USER"],
-] as const;
-
 /**
- * A connection was edited in the VPNs tab: push the new values into its .env and
- * regenerate everything derived from it.
+ * A connection was edited in the VPNs tab: read its .json, apply the form, write it
+ * back whole and regenerate everything derived from it.
  */
 export async function updateConnector(profile: Profile, input: ConnectorInput): Promise<string[]> {
-  const envFile = profile.envFile;
-  if (!envFile) return [];
-  const name = envFile.slice(envFile.lastIndexOf("/") + 1, -4);
-  if (input.ovpnConfig?.trim()) normalizeOvpnConfig(input.ovpnConfig); // before any write
+  const connFile = profile.connFile;
+  if (!connFile) return [];
+  const name = slugOf(connFile);
+  const c = readConnSync(connFile);
+  if (!c) throw new HttpError(404, `${connFile} is missing or is not a connection file`);
+  const type = typeof input.type === "string" ? vpnType(input.type) : c.type;
+  const otpSecret = validate(type, input);
 
   // the typed name may change case or spelling, but the files are named after the
   // lowercase form: a different slug would be a different connection
   const label = String(input.name ?? "").trim();
-  if (label) {
-    if (slugify(label) !== name.toLowerCase()) {
-      throw new HttpError(400, `this connection's files are connector/${name} and ${envFile}; renaming is not supported — create a new connection instead`);
+  if (label && slugify(label) !== name.toLowerCase()) {
+    throw new HttpError(400, `this connection's files are connector/${name} and ${connFile}; renaming is not supported — create a new connection instead`);
+  }
+  if (label) c.name = label;
+  c.type = type;
+  if (typeof input.container === "string") c.container = input.container.trim() || defaultContainer(label || c.name);
+  const oc = c.openconnect ?? { server: "" };
+  if (typeof input.server === "string") oc.server = input.server.trim();
+  if (typeof input.protocol === "string") oc.protocol = input.protocol.trim() || "anyconnect";
+  c.openconnect = oc;
+  const auth = c.auth ?? { user: "", password: "" };
+  if (typeof input.user === "string") auth.user = input.user.trim();
+  // an empty password in the form means "keep the stored one"; credential input off clears it
+  if (input.clearPassword) auth.password = "";
+  else if (input.password) auth.password = input.password;
+  c.auth = auth;
+  if (typeof input.hasOtp === "boolean") c.otp.enabled = input.hasOtp;
+  // otp mode off drops the secret; an empty box with OTP on keeps the stored one
+  if (!c.otp.enabled) c.otp.secret = "";
+  else if (otpSecret) c.otp.secret = otpSecret;
+  if (typeof input.manualOtp === "boolean") c.otp.manual = input.manualOtp;
+  // checked first: a taken port rejects the whole edit before anything is written
+  if (input.publish === null && c.ports.publish) {
+    // back to MulVCM's port: a free one, picked now
+    delete c.ports.publish;
+    const used = await usedPorts(connFile);
+    const slots = heldByOthers(connFile);
+    const busy = (port: number) => slots.includes(port) || used.some((u) => clashes({ ip: "127.0.0.1", port, proto: "tcp" }, u));
+    if (!c.ports.http || busy(c.ports.http)) {
+      let port = HTTP_PORT_BASE;
+      while (busy(port)) port++;
+      c.ports.http = port;
     }
-    await upsertEnvFile(envFile, "OC_NAME", label);
+  } else if (Array.isArray(input.publish)) {
+    c.ports.publish = await checkPublish(input.publish, connFile);
+    c.ports.http = 0; // the list replaces it
   }
+  // connections written before ports were tracked get one now, so compose can publish it
+  const others = listConns().filter((x) => x.rel !== connFile);
+  if (PROXY_TUN && !c.ports.socks) c.ports.socks = freePort(others.map((x) => x.conn.ports.socks ?? 0), SOCKS_PORT_BASE);
+  if (!c.ports.http && !c.ports.publish) c.ports.http = freePort(heldByOthers(connFile), HTTP_PORT_BASE);
+  if (TERMINALS && !c.ports.terminal) c.ports.terminal = freePort(others.map((x) => x.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE);
 
-  for (const [field, key] of EDITABLE) {
-    const v = input[field];
-    if (typeof v !== "string") continue;
-    await upsertEnvFile(envFile, key, field === "container" ? v.trim() || defaultContainer(label || name) : v.trim());
-  }
-  // an empty password in the form means "keep the stored one"
-  if (input.password) await upsertEnvFile(envFile, "OC_PASSWORD", input.password);
-  if (typeof input.hasOtp === "boolean") await upsertEnvFile(envFile, "OC_HAS_OTP", input.hasOtp ? "1" : "0");
-  if (typeof input.manualOtp === "boolean") await upsertEnvFile(envFile, "OVPN_OTP_MANUAL", input.manualOtp ? "1" : "0");
-  // .envs written before ports were tracked get one now, so compose can publish it
-  const env = readEnvSync(envFile);
-  if (!env.OC_SOCKS_PORT) {
-    await upsertEnvFile(envFile, "OC_SOCKS_PORT", String(freePort(connections().map((c) => c.socksPort), SOCKS_PORT_BASE)));
-  }
-  if (!env.OC_HTTP_PORT) {
-    await upsertEnvFile(envFile, "OC_HTTP_PORT", String(freePort(connections().map((c) => c.httpPort), HTTP_PORT_BASE)));
-  }
-
-  // switching the type rewrites the whole script set, so read it back after the writes
-  const type = readEnvSync(envFile).VPN_TYPE === "openvpn" ? "openvpn" : "openconnect";
-  const files = await writeTemplates(name, type);
+  await writeConn(connFile, c);
+  const files = await writeTemplates(name, c.container, type);
   // an empty config box means "keep the one that is there"
-  if (type === "openvpn" && input.ovpnConfig?.trim()) files.push(await writeOvpnConfig(name, input.ovpnConfig));
-  files.push(envFile, await regenerateCompose());
+  files.push(...(await writeConfig(name, type, input)));
+  files.push(connFile, await regenerateCompose());
   return files;
 }
 
 /**
- * A connection was deleted in the VPNs tab: take its generated files with it and drop
- * its service from the compose file. The container itself is left alone — remove it
- * with `docker rm -f <container>` if it is still running.
+ * At start: bring every connection in line with the DANGEROUS_* switches. With
+ * node-terminal on, each .json gets a terminal section and port and each Dockerfile the
+ * binary; with it off, all of that is taken out again. The next Start rebuilds the
+ * container from the new Dockerfile. Returns the connections that changed.
+ */
+export async function applyModules(): Promise<string[]> {
+  const changed: string[] = [];
+  for (const { slug, rel, conn } of listConns()) {
+    const on = !!conn.terminal && !!conn.ports.terminal;
+    const termOk = on === TERMINALS && !(on && conn.terminal?.allowOrigin !== tidy(conn).terminal?.allowOrigin);
+    // a file from before isolation has a socks port but no proxyTun: it is reshaped too
+    const proxyOk = !!conn.proxyTun === PROXY_TUN && PROXY_TUN === !!conn.ports.socks;
+    if (termOk && proxyOk) {
+      // templates follow MulVCM's version (and a stock nginx default.conf with them)
+      await writeTemplates(slug, conn.container || defaultContainer(slug), conn.type);
+      continue;
+    }
+    if (PROXY_TUN && !conn.ports.socks) {
+      const others = listConns().filter((x) => x.rel !== rel);
+      conn.ports.socks = freePort(others.map((x) => x.conn.ports.socks ?? 0), SOCKS_PORT_BASE);
+    }
+    if (TERMINALS && !conn.ports.terminal) {
+      const others = listConns().filter((x) => x.rel !== rel);
+      conn.ports.terminal = freePort(others.map((x) => x.conn.ports.terminal ?? 0), TERMINAL_PORT_BASE);
+    }
+    await writeConn(rel, conn);
+    await writeTemplates(slug, conn.container || defaultContainer(slug), conn.type);
+    changed.push(slug);
+  }
+  // always: the web-terminal service and the networks follow the switches too
+  await regenerateCompose();
+  return changed;
+}
+
+/**
+ * A connection was deleted in the VPNs tab: take its files with it and drop its
+ * service from the compose file. The container itself is left alone — remove it with
+ * `docker rm -f <container>` if it is still running.
  */
 export async function removeConnector(profile: Profile): Promise<string[]> {
-  const envFile = profile.envFile;
-  if (!envFile) return [];
-  const name = envFile.slice(envFile.lastIndexOf("/") + 1, -4);
+  const connFile = profile.connFile;
+  if (!connFile) return [];
+  const name = slugOf(connFile);
   if (!NAME_RE.test(name)) throw new HttpError(400, `refusing to delete files for "${name}"`);
   const removed: string[] = [];
-  for (const rel of [envFile, `${CONNECTOR_DIR}/${name}`]) {
+  for (const rel of [connFile, `${CONNECTOR_DIR}/${name}`]) {
     if (!(await fs.stat(resolveSafe(rel)).catch(() => null))) continue;
     await removeFile(rel);
     removed.push(rel);

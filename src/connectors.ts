@@ -1,78 +1,58 @@
-import fs from "node:fs";
-import path from "node:path";
-import { WORKSPACE } from "./config.js";
-import { readEnvSync, upsertEnvFile } from "./files.js";
+import { CONNECTOR_DIR, CREDS_DIR, listConns, readConnSync, writeConn } from "./connfile.js";
 import type { Profile, ProfileStore } from "./store.js";
 
 /**
  * Workspace layout:
- *   connector/<name>/   Dockerfile + start.sh for that connection's container
- *   creds/<name>.env    its credentials — the source of truth MulVCM reads and writes
+ *   connector/<name>/   Dockerfile + mulvcm-agent for that connection's container
+ *   creds/<name>.json   the connection itself — the source of truth MulVCM reads and writes
  *
- * Any creds/*.env with an OC_SERVER line is a connection; MulVCM lists it under that
- * file's name and execs openconnect into the container it names (OC_CONTAINER).
+ * Every creds/*.json with a "type" is a connection; MulVCM lists it under that file's
+ * name and drives the agent in the container it names.
  */
 
-export const CONNECTOR_DIR = "connector";
-export const CREDS_DIR = "creds";
+export { CONNECTOR_DIR, CREDS_DIR };
 
-const ENV_MAP = {
-  name: "OC_NAME",
-  type: "VPN_TYPE",
-  server: "OC_SERVER",
-  protocol: "OC_PROTOCOL",
-  container: "OC_CONTAINER",
-  user: "OC_USER",
-  password: "OC_PASSWORD",
-  authgroup: "OC_AUTHGROUP",
-  servercert: "OC_SERVERCERT",
-  extraArgs: "OC_EXTRA_ARGS",
-} as const satisfies Partial<Record<keyof Profile, string>>;
-
-/** Profile with non-empty values from its linked .env applied on top. */
+/** Profile with the values from its linked connection file applied on top. */
 export function effective(p: Profile): Profile {
-  if (!p.envFile) return p;
-  const env = readEnvSync(p.envFile);
-  const out = { ...p };
-  for (const [field, key] of Object.entries(ENV_MAP) as [keyof typeof ENV_MAP, string][]) {
-    const v = env[key];
-    if (v) (out as unknown as Record<string, string>)[field] = v;
-  }
-  if (out.type !== "openvpn") out.type = "openconnect"; // anything else is a typo
-  if (env.OC_HAS_OTP) out.hasOtp = env.OC_HAS_OTP !== "0";
-  if (env.OVPN_OTP_MANUAL) out.manualOtp = env.OVPN_OTP_MANUAL !== "0";
-  if (env.OC_VERBOSE) out.verbose = env.OC_VERBOSE !== "0";
+  if (!p.connFile) return p;
+  const c = readConnSync(p.connFile);
+  if (!c) return p;
+  const oc = c.openconnect;
+  const out: Profile = {
+    ...p,
+    name: c.name || p.name,
+    type: c.type,
+    container: c.container || p.container,
+    server: oc?.server ?? "",
+    protocol: oc?.protocol || "anyconnect",
+    authgroup: oc?.authgroup ?? "",
+    servercert: oc?.servercert ?? "",
+    extraArgs: oc?.extraArgs ?? c.openvpn?.extraArgs ?? "",
+    user: c.auth?.user ?? "",
+    password: c.auth?.password ?? "",
+    hasOtp: c.otp.enabled,
+    manualOtp: c.otp.manual !== false,
+    verbose: !!c.verbose,
+  };
   return out;
 }
 
-/** Create a profile for every creds/*.env that doesn't have one yet. */
+/** Create a profile for every creds/*.json that doesn't have one yet. */
 export function syncConnectors(store: ProfileStore): void {
-  let files: string[];
-  try {
-    files = fs.readdirSync(path.join(WORKSPACE, CREDS_DIR));
-  } catch {
-    return;
-  }
-  for (const f of files) {
-    if (!f.endsWith(".env")) continue;
-    const rel = `${CREDS_DIR}/${f}`;
-    const env = readEnvSync(rel);
-    if (!("OC_SERVER" in env)) continue;
-    if (store.list().some((p) => p.envFile === rel)) continue;
-    const slug = f.slice(0, -4);
-    // OC_NAME is the name as it was typed; the file name is its lowercase form
-    const name = env.OC_NAME || slug;
-    store.create({ name, container: env.OC_CONTAINER || `VPN-${name}`, envFile: rel });
+  for (const { rel, slug, conn } of listConns()) {
+    if (store.list().some((p) => p.connFile === rel)) continue;
+    store.create({ name: conn.name || slug, type: conn.type, container: conn.container || `VPN-${conn.name || slug}`, connFile: rel });
   }
 }
 
-/** Persist a pinned cert: into the linked .env when there is one, else the profile. */
+/** Persist a pinned cert: into the linked connection file when there is one, else the profile. */
 export async function savePin(store: ProfileStore, id: string, pin: string): Promise<void> {
   const p = store.get(id);
   if (!p) return;
-  if (p.envFile) {
-    await upsertEnvFile(p.envFile, ENV_MAP.servercert, pin);
-    if (p.servercert) store.update(id, { servercert: "" }); // the .env is the source of truth
+  const c = p.connFile ? readConnSync(p.connFile) : null;
+  if (p.connFile && c) {
+    await writeConn(p.connFile, { ...c, openconnect: { server: "", ...c.openconnect, servercert: pin } });
+    if (p.servercert) store.update(id, { servercert: "" }); // the file is the source of truth
   } else {
     store.update(id, { servercert: pin });
   }

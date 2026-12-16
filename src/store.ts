@@ -4,13 +4,13 @@ import path from "node:path";
 import { DATA_DIR } from "./config.js";
 import { HttpError } from "./util.js";
 
-/** openconnect (Cisco/GlobalProtect/…) or an OpenVPN client with a .ovpn config. */
-export type VpnType = "openconnect" | "openvpn";
+/** openconnect (Cisco/GlobalProtect/…), an OpenVPN client with a .ovpn config, or WireGuard with a wg .conf. */
+export type VpnType = "openconnect" | "openvpn" | "wireguard";
 
 export interface Profile {
   id: string;
   name: string;
-  /** Which client the connector runs: openconnect or openvpn. */
+  /** Which client the connector runs: openconnect, openvpn or wireguard. */
   type: VpnType;
   /** Container to `exec` openconnect in (required). */
   container: string;
@@ -37,10 +37,10 @@ export interface Profile {
   /** Pin unknown certs without asking (convenient, but trusts whatever cert you get). */
   autoTrustCert: boolean;
   /**
-   * Workspace-relative .env (connectors/<name>/.env) whose OC_* values override the
+   * Workspace-relative connection file (creds/<name>.json) whose values override the
    * fields above; pinned certs are written back there. Empty = profile-only.
    */
-  envFile: string;
+  connFile: string;
 }
 
 export type PublicProfile = Profile & { hasPassword: boolean };
@@ -66,12 +66,12 @@ const DEFAULTS: Omit<Profile, "id"> = {
   autoStart: false,
   autoRestart: true,
   autoTrustCert: false,
-  envFile: "",
+  connFile: "",
 };
 
-const STRING_KEYS = ["name", "container", "server", "protocol", "user", "authgroup", "servercert", "extraArgs", "envFile"] as const;
+const STRING_KEYS = ["name", "container", "server", "protocol", "user", "authgroup", "servercert", "extraArgs", "connFile"] as const;
 /** Free-text fields with a fixed set of values. */
-const ENUM_KEYS = { type: ["openconnect", "openvpn"] } as const;
+const ENUM_KEYS = { type: ["openconnect", "openvpn", "wireguard"] } as const;
 const BOOL_KEYS = ["hasOtp", "manualOtp", "verbose", "autoStart", "autoRestart", "autoTrustCert"] as const;
 
 export function publicProfile(p: Profile): PublicProfile {
@@ -85,8 +85,14 @@ export class ProfileStore {
   load(): void {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     if (!fs.existsSync(this.file)) return;
-    const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as Partial<Profile>[];
-    this.items = raw.map((p) => ({ ...DEFAULTS, ...p, id: p.id ?? randomUUID().slice(0, 8) }));
+    const raw = JSON.parse(fs.readFileSync(this.file, "utf8")) as (Partial<Profile> & { envFile?: string })[];
+    this.items = raw.map(({ envFile, ...p }) => ({
+      ...DEFAULTS,
+      ...p,
+      // saved before creds/<name>.env became creds/<name>.json
+      connFile: p.connFile ?? (envFile ? envFile.replace(/\.env$/, ".json") : ""),
+      id: p.id ?? randomUUID().slice(0, 8),
+    }));
   }
 
   private save(): void {

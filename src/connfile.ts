@@ -1,0 +1,228 @@
+import { randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import { parseEnv, resolveSafe, writeText } from "./files.js";
+import { PROXY_TUN, TERMINALS, WEB_TERMINAL_URL } from "./config.js";
+import type { VpnType } from "./store.js";
+
+/**
+ * creds/<name>.json — one connection, read by MulVCM and (mounted read-only on
+ * /etc/mulvcm/connection.json) by the mulvcm-agent in its container. Only the section
+ * of the connection's own type is written, so a WireGuard file never carries
+ * openconnect or openvpn settings.
+ */
+export interface ConnFile {
+  /** the name as it was typed; the file, folder and image use its lowercase form */
+  name: string;
+  type: VpnType;
+  container: string;
+  /**
+   * host ports nginx (:443) is published on; socks (microsocks, container :1080) only
+   * with DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION, terminal (container :7022,
+   * on 127.0.0.1) only with DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS. publish, when
+   * set, replaces http with the user's own compose lines
+   * ("[ip:]hostPort:containerPort[/proto]"); the file then has no http at all.
+   */
+  ports: { socks?: number; http: number; terminal?: number; publish?: string[] };
+  /** only when credential input is on; wireguard hooks see them as $VPN_USER / $VPN_PASSWORD */
+  auth?: { user: string; password: string };
+  otp: {
+    enabled: boolean;
+    /** TOTP seed (base32): with OTP on, the agent generates the code with quick-gotp */
+    secret?: string;
+    /** openvpn only: the code goes next to the password (pw123456) */
+    manual?: boolean;
+  };
+  openconnect?: { server: string; protocol?: string; authgroup?: string; servercert?: string; extraArgs?: string };
+  /** config: a path in the container; empty = the first *.ovpn in connector/<name>/conf/ */
+  openvpn?: { config?: string; extraArgs?: string };
+  /** config: a path in the container; empty = the first *.conf in connector/<name>/conf/ */
+  wireguard?: { config?: string };
+  /** bearer token MulVCM uses for the agent's API */
+  agent: { token: string };
+  /**
+   * DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS only, removed otherwise: the agent runs node-terminal with
+   * this token; allowOrigin = the only web-terminal page it accepts
+   */
+  terminal?: { token: string; allowOrigin?: string };
+  /** DANGEROUS_PROXY_TUN_DISABLE_VPN_NETWORK_ISOLATION only: microsocks + the API on the network */
+  proxyTun?: boolean;
+  verbose?: boolean;
+}
+
+export const CONNECTOR_DIR = "connector";
+export const CREDS_DIR = "creds";
+/** certs/: the one self-signed certificate every connector's nginx serves (certs.ts) */
+export const CERTS_DIR = "certs";
+
+export function connRel(slug: string): string {
+  return `${CREDS_DIR}/${slug}.json`;
+}
+
+/** creds/<slug>.json -> <slug> */
+export function slugOf(rel: string): string {
+  return rel.slice(rel.lastIndexOf("/") + 1).replace(/\.json$/, "");
+}
+
+export function newAgentToken(): string {
+  return randomBytes(24).toString("base64url");
+}
+
+function vpnType(v: unknown): VpnType {
+  return v === "openvpn" || v === "wireguard" ? v : "openconnect";
+}
+
+/** A parsed connection file, or null when it is missing or is not one. */
+export function readConnSync(rel: string): ConnFile | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fsSync.readFileSync(resolveSafe(rel), "utf8"));
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || !("type" in raw)) return null;
+  const c = raw as Partial<ConnFile>;
+  return {
+    ...c,
+    name: String(c.name ?? slugOf(rel)),
+    type: vpnType(c.type),
+    container: String(c.container ?? ""),
+    ports: {
+      socks: Number(c.ports?.socks) || 0,
+      http: Number(c.ports?.http) || 0,
+      terminal: Number(c.ports?.terminal) || 0,
+      ...(Array.isArray(c.ports?.publish) ? { publish: c.ports.publish.map(String) } : {}),
+    },
+    otp: { ...c.otp, enabled: c.otp?.enabled !== false },
+    agent: { token: String(c.agent?.token ?? "") },
+  } as ConnFile;
+}
+
+/** Drop what does not belong to the connection's type, in a stable key order. */
+export function tidy(c: ConnFile): ConnFile {
+  const out: ConnFile = {
+    name: c.name,
+    type: c.type,
+    container: c.container,
+    ports: {
+      ...(PROXY_TUN && c.ports.socks ? { socks: c.ports.socks } : {}),
+      // MulVCM's port only when the connection has no list of its own
+      ...(c.ports.http && !c.ports.publish ? { http: c.ports.http } : {}),
+      ...(TERMINALS && c.ports.terminal ? { terminal: c.ports.terminal } : {}),
+      ...(c.ports.publish ? { publish: c.ports.publish } : {}),
+    },
+    ...(c.auth && (c.auth.user || c.auth.password) ? { auth: c.auth } : {}),
+    otp: {
+      enabled: c.otp.enabled,
+      ...(c.otp.enabled && c.otp.secret ? { secret: c.otp.secret } : {}),
+      ...(c.type === "openvpn" ? { manual: c.otp.manual !== false } : {}),
+    },
+  } as ConnFile;
+  if (c.type === "openconnect") {
+    const oc = c.openconnect ?? { server: "" };
+    out.openconnect = {
+      server: oc.server ?? "",
+      protocol: oc.protocol || "anyconnect",
+      authgroup: oc.authgroup ?? "",
+      servercert: oc.servercert ?? "",
+      extraArgs: oc.extraArgs ?? "",
+    };
+  } else if (c.type === "openvpn") {
+    out.openvpn = { config: c.openvpn?.config ?? "", extraArgs: c.openvpn?.extraArgs ?? "" };
+  } else {
+    out.wireguard = { config: c.wireguard?.config ?? "" };
+  }
+  if (c.verbose) out.verbose = true;
+  out.agent = { token: c.agent.token || newAgentToken() };
+  // isolation is off: the agent runs microsocks and opens its API to the network
+  if (PROXY_TUN) out.proxyTun = true;
+  // the module is off: the section goes, so the agent starts no shell server
+  if (TERMINALS) {
+    out.terminal = {
+      token: c.terminal?.token || newAgentToken(),
+      allowOrigin: new URL(WEB_TERMINAL_URL).origin,
+    };
+  }
+  return out;
+}
+
+/**
+ * Write the whole file (mode 600). Written in place rather than renamed over, so the
+ * single-file bind mount in the running container keeps seeing it.
+ */
+export async function writeConn(rel: string, c: ConnFile): Promise<ConnFile> {
+  const t = tidy(c);
+  await writeText(rel, `${JSON.stringify(t, null, 2)}\n`);
+  return t;
+}
+
+/** Every creds/*.json that describes a connection, sorted by file name. */
+export function listConns(): { slug: string; rel: string; conn: ConnFile }[] {
+  let files: string[];
+  try {
+    files = fsSync.readdirSync(resolveSafe(CREDS_DIR));
+  } catch {
+    return [];
+  }
+  const out: { slug: string; rel: string; conn: ConnFile }[] = [];
+  for (const f of files.sort()) {
+    if (!f.endsWith(".json")) continue;
+    const rel = `${CREDS_DIR}/${f}`;
+    const conn = readConnSync(rel);
+    if (conn) out.push({ slug: f.slice(0, -5), rel, conn });
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ from the old .env
+
+/** creds/<name>.env (OC_* keys) as a connection file. */
+export function connFromEnv(env: Record<string, string>, slug: string): ConnFile {
+  const type = vpnType(env.VPN_TYPE);
+  return tidy({
+    name: env.OC_NAME || slug,
+    type,
+    container: env.OC_CONTAINER || `VPN-${env.OC_NAME || slug}`,
+    ports: { socks: Number(env.OC_SOCKS_PORT) || 0, http: Number(env.OC_HTTP_PORT) || 0 },
+    auth: { user: env.OC_USER ?? "", password: env.OC_PASSWORD ?? "" },
+    otp: { enabled: env.OC_HAS_OTP !== "0", secret: env.OC_OTP_SECRET ?? "", manual: env.OVPN_OTP_MANUAL !== "0" },
+    openconnect: {
+      server: env.OC_SERVER ?? "",
+      protocol: env.OC_PROTOCOL,
+      authgroup: env.OC_AUTHGROUP,
+      servercert: env.OC_SERVERCERT,
+      extraArgs: env.OC_EXTRA_ARGS,
+    },
+    openvpn: { config: env.OVPN_CONFIG, extraArgs: env.OC_EXTRA_ARGS },
+    wireguard: { config: env.WG_CONFIG },
+    agent: { token: "" },
+    verbose: env.OC_VERBOSE === "1",
+  });
+}
+
+/**
+ * Connections made before creds/*.json kept their settings in creds/<name>.env. Turn
+ * each into creds/<name>.json and delete the .env. A .json already there wins and the
+ * .env is left alone. Returns what was converted.
+ */
+export async function migrateEnvCreds(): Promise<string[]> {
+  let files: string[];
+  try {
+    files = await fs.readdir(resolveSafe(CREDS_DIR));
+  } catch {
+    return [];
+  }
+  const done: string[] = [];
+  for (const f of files) {
+    if (!f.endsWith(".env")) continue;
+    const slug = f.slice(0, -4);
+    const envRel = `${CREDS_DIR}/${f}`;
+    const env = parseEnv(await fs.readFile(resolveSafe(envRel), "utf8").catch(() => ""));
+    if (!("OC_SERVER" in env)) continue; // not a connection
+    if (fsSync.existsSync(resolveSafe(connRel(slug)))) continue;
+    await writeConn(connRel(slug), connFromEnv(env, slug));
+    await fs.rm(resolveSafe(envRel));
+    done.push(`${envRel} -> ${connRel(slug)}`);
+  }
+  return done;
+}

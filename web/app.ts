@@ -25,7 +25,7 @@ interface SessionInfo {
   nextRestartAt: number | null;
 }
 
-type VpnKind = "openconnect" | "openvpn";
+type VpnKind = "openconnect" | "openvpn" | "wireguard";
 
 interface ProfileView {
   id: string;
@@ -40,16 +40,29 @@ interface ProfileView {
   extraArgs: string;
   hasOtp: boolean;
   manualOtp: boolean;
-  /** openvpn: a .ovpn is already in connector/<name>/openvpn/ */
+  /** openvpn: a .ovpn is already in connector/<name>/conf/ */
   ovpnConfig: boolean;
+  /** wireguard: a .conf is already in connector/<name>/conf/ */
+  wgConfig: boolean;
+  /** the config file in use (conf/connect.ovpn or conf/connect.conf), "" when none */
+  configFile: string;
   verbose: boolean;
   autoStart: boolean;
   autoRestart: boolean;
   autoTrustCert: boolean;
   hasPassword: boolean;
-  envFile: string;
+  /** an OTP secret is stored in the connection file, so codes are generated, not asked */
+  hasOtpSecret: boolean;
+  /** creds/<name>.json of a generated connection, "" for a hand-made profile */
+  connFile: string;
+  /** the connection's own host port lines; null = MulVCM publishes nginx on httpPort */
+  publish: string[] | null;
+  httpPort: number;
   session: SessionInfo;
 }
+
+/** A host port somebody holds (GET /api/ports). */
+interface UsedPort { ip: string; port: number; proto: "tcp" | "udp"; owner: string }
 
 interface EngineStatus { ok: boolean; bin: string; socket: string; mounted: boolean; version: string; error: string }
 
@@ -110,9 +123,29 @@ async function api<T = unknown>(method: string, url: string, body?: unknown): Pr
 
 const streamUrl = (url: string): string => `${url}${url.includes("?") ? "&" : "?"}t=${encodeURIComponent(token)}`;
 
-function toast(msg: string): void {
-  console.warn(msg);
-  alert(msg);
+/**
+ * A short message in the corner: red for errors, which stay 8 s, and plain for info,
+ * 4 s. Click one to close it. Details of what happened go to the connection's log.
+ */
+function toast(msg: string, kind: "error" | "info" = "error"): void {
+  if (kind === "error") console.warn(msg);
+  const box = $("#toasts") as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  const close = () => {
+    el.classList.add("gone");
+    setTimeout(() => {
+      el.remove();
+      if (!box.childElementCount) box.hidePopover?.();
+    }, 200);
+  };
+  el.addEventListener("click", close);
+  box.append(el);
+  // re-open so the stack sits above a dialog opened after it
+  box.hidePopover?.();
+  box.showPopover?.();
+  setTimeout(close, kind === "error" ? 8000 : 4000);
 }
 
 function askToken(): void {
@@ -163,8 +196,72 @@ function showTab(name: string): void {
   if (name === "files") void loadTree();
   if (name === "compose") void loadCompose();
   if (name === "proxies") void loadSidecars();
+  if (name === "terminal") void loadTerminals();
 }
 document.querySelectorAll<HTMLButtonElement>("header nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab!)));
+
+// ------------------------------------------------------------------ terminals (DANGEROUS)
+
+interface Modules { terminals: boolean; webTerminal: string | null }
+interface TerminalNode { name: string; slug: string; container: string; address: string; token: string }
+
+let modules: Modules = { terminals: false, webTerminal: null };
+
+/** The Terminal tab exists only when MulVCM was started with a DANGEROUS_* module on. */
+async function initModules(): Promise<void> {
+  modules = await api<Modules>("GET", "/api/modules").catch(() => modules);
+  const on = modules.terminals;
+  $("#terminal-btn").hidden = !on;
+  if (on && !TABS.includes("terminal")) TABS.push("terminal");
+  if (!on && currentTab === "terminal") showTab("vpn");
+  else if (on && store("mulvcm.tab") === "terminal") showTab("terminal");
+}
+
+async function loadTerminals(): Promise<void> {
+  const box = $("#term-nodes");
+  if (!modules.terminals) {
+    box.innerHTML = `<p class="empty">node-terminal is off (DANGEROUS_TERMINAL_BRIDGES_ALL_VPN_NETWORKS): the connectors run no shells.</p>`;
+  } else {
+    const nodes = await api<TerminalNode[]>("GET", "/api/terminals").catch((e: Error) => {
+      toast(e.message);
+      return [] as TerminalNode[];
+    });
+    box.innerHTML = nodes.length
+      ? `<table class="term-nodes"><thead><tr><th>connection</th><th>address (Add Server)</th><th>token</th><th></th></tr></thead><tbody>${nodes
+          .map(
+            (n, i) =>
+              `<tr><td>${esc(n.name)}</td><td><code>${esc(n.address)}</code></td><td><code data-tok="${i}">••••••••</code></td>` +
+              `<td><button data-show="${i}">show</button> <button data-copy="${i}">copy token</button></td></tr>`,
+          )
+          .join("")}</tbody></table><p class="empty">Running only after the connection was Started since node-terminal was switched on (its container is rebuilt then).</p>`
+      : `<p class="empty">No connections yet.</p>`;
+    box.querySelectorAll<HTMLButtonElement>("[data-show]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const c = box.querySelector<HTMLElement>(`[data-tok="${b.dataset.show}"]`)!;
+        const shown = c.textContent !== "••••••••";
+        c.textContent = shown ? "••••••••" : nodes[Number(b.dataset.show)].token;
+        b.textContent = shown ? "show" : "hide";
+      }),
+    );
+    box.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((b) =>
+      b.addEventListener("click", () => {
+        void navigator.clipboard.writeText(nodes[Number(b.dataset.copy)].token).then(
+          () => toast("token copied", "info"),
+          () => toast("clipboard not available here; use show"),
+        );
+      }),
+    );
+  }
+  const web = $("#term-web");
+  web.hidden = !modules.webTerminal;
+  if (modules.webTerminal) {
+    const link = $<HTMLAnchorElement>("#term-web-link");
+    link.href = link.textContent = modules.webTerminal;
+    const frame = $<HTMLIFrameElement>("#term-frame");
+    if (frame.src !== modules.webTerminal) frame.src = modules.webTerminal;
+  }
+}
+void initModules();
 
 // ------------------------------------------------------------------ notifications
 
@@ -273,7 +370,7 @@ function renderVpnHead(p: ProfileView): void {
       const act = b.dataset.act!;
       if (act === "edit") return openProfileDialog(p);
       if (act === "delete") {
-        const files = p.envFile ? `\n\nThis deletes its files too:\n  ${p.envFile}\n  connector/${p.envFile.slice(p.envFile.lastIndexOf("/") + 1, -4)}/\nand drops its service from docker-compose.yml.` : "";
+        const files = p.connFile ? `\n\nThis deletes its files too:\n  ${p.connFile}\n  connector/${p.connFile.slice(p.connFile.lastIndexOf("/") + 1, -5)}/\nand drops its service from docker-compose.yml.` : "";
         if (confirm(`Delete connection "${p.name}"? Running openconnect will be stopped.${files}`)) {
           void api("DELETE", `/api/profiles/${p.id}`)
             .then(() => {
@@ -288,18 +385,19 @@ function renderVpnHead(p: ProfileView): void {
     }),
   );
   const bits = [
-    `<span>server <b>${esc(p.server)}</b></span>`,
-    p.type === "openvpn" ? `<span>openvpn</span>` : `<span>openconnect <b>${esc(p.protocol)}</b></span>`,
+    // openvpn / wireguard dial what their config file says, so they have no server
+    p.type === "openconnect" ? `<span>server <b>${esc(p.server)}</b></span>` : "",
+    p.type === "openconnect" ? `<span>openconnect <b>${esc(p.protocol)}</b></span>` : `<span>${p.type}</span>`,
     `<span>in <b>${esc(p.container)}</b></span>`,
     s.ip ? `<span>ip <b>${esc(s.ip)}</b></span>` : "",
     s.since ? `<span>up ${ago(s.since)}</span>` : "",
     p.servercert ? `<span title="${esc(p.servercert)}">pinned <b>${esc(p.servercert.slice(0, 22))}…</b> <a href="#" id="clear-pin">clear</a></span>` : "",
     p.hasOtp
-      ? `<span>OTP at login${p.type === "openvpn" && p.manualOtp ? " <b>next to the password</b>" : ""}</span>`
+      ? `<span>OTP at login${p.hasOtpSecret ? " <b>generated from the secret</b>" : ""}${p.type === "openvpn" && p.manualOtp ? " <b>next to the password</b>" : ""}</span>`
       : `<span>no OTP — connects on its own</span>`,
     p.verbose ? `<span>verbose -v</span>` : "",
     s.state === "exited" && s.exitCode !== null ? `<span>exit code <b>${esc(s.exitCode)}</b></span>` : "",
-    p.envFile ? `<span>config <b>${esc(p.envFile)}</b></span>` : "",
+    p.connFile ? `<span>config <b>${esc(p.connFile)}</b></span>` : "",
     s.lastError ? `<span class="err">${esc(s.lastError)}</span>` : "",
     engine.ok ? "" : `<span class="err">${esc(engineHint())}</span>`,
   ];
@@ -436,57 +534,255 @@ function openProfileDialog(p: ProfileView | null): void {
   form.reset();
   $("#profile-title").textContent = p ? `Edit ${p.name}` : "New connection";
   const note = $("#profile-envnote");
-  note.hidden = !p?.envFile;
-  note.textContent = p?.envFile ? `Linked to ${p.envFile}: non-empty OC_* values there override this form (edit them in Files).` : "";
+  note.hidden = !p?.connFile;
+  note.textContent = p?.connFile ? `Saved in ${p.connFile} — this form edits that file (you can also edit it in Files).` : "";
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
-  const v = p ?? { name: "", type: "openconnect" as VpnKind, server: "", protocol: "anyconnect", container: "", user: "", hasOtp: true, manualOtp: true, ovpnConfig: false, hasPassword: false };
+  const v = p ?? { name: "", type: "openconnect" as VpnKind, server: "", protocol: "anyconnect", container: "", user: "", hasOtp: true, manualOtp: true, ovpnConfig: false, wgConfig: false, configFile: "", hasPassword: false, hasOtpSecret: false };
   for (const k of ["name", "type", "server", "protocol", "container", "user"] as const) f[k].value = v[k];
+  // a new connection starts with credentials on; an existing one shows what it has
+  f.hasCreds.checked = !p || !!v.user || v.hasPassword;
   f.hasOtp.checked = v.hasOtp;
+  f.otpSecret.value = "";
+  f.otpSecret.placeholder = v.hasOtpSecret ? "(stored — leave empty to keep)" : "optional — asked at connect if empty";
   f.manualOtp.checked = v.manualOtp;
   f.ovpnConfig.value = "";
   f.ovpnConfig.placeholder = v.ovpnConfig
     ? "a config is already in place — paste a new .ovpn (or its base64) to replace it"
-    : "paste the .ovpn here, or its base64 — saved to connector/<name>/openvpn/client.ovpn";
+    : "paste the .ovpn here, or its base64 — saved to connector/<name>/conf/connect.ovpn";
+  f.wgConfig.value = "";
+  f.wgConfig.placeholder = v.wgConfig
+    ? "a config is already in place — paste a new .conf (or its base64) to replace it"
+    : "paste the .conf ([Interface] + [Peer]) here, or its base64 — saved to connector/<name>/conf/connect.conf";
   followType();
   f.password.placeholder = v.hasPassword ? "(stored — leave empty to keep)" : "optional — asked at connect if empty";
+  loadedConfig = "";
+  if (p?.configFile) void loadConfig(p);
   void refreshContainers();
+  // ports: always a list. A connection without one starts with the port it has (or, a
+  // new one, a free one), so changing the port is all it takes
+  portList.replaceChildren();
+  for (const line of p?.publish ?? []) addPortRow(line);
+  if (!p?.publish) $("#port-add").click();
+  usedHosts = [];
+  void loadUsedPorts(p);
   dlg.showModal();
 }
 
+// ------------------------------------------------------------------ ports
+
+const portList = $("#port-list");
+/** host ports held by other connections, the web-terminal and running containers */
+let usedHosts: UsedPort[] = [];
+const PORT_RE = /^(?:(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:.]+\]):)?(\d{1,5}):(\d{1,5})(?:\/(tcp|udp))?$/;
+
+interface Mapping { ip: string; host: number; container: number; proto: "tcp" | "udp"; prefix: string; suffix: string }
+
+/** "[ip:]host:container[/proto]", the same rule the server checks. */
+function parsePort(line: string): Mapping | null {
+  const m = PORT_RE.exec(line.trim());
+  if (!m) return null;
+  const host = Number(m[2]);
+  const container = Number(m[3]);
+  if (!host || host > 65535 || !container || container > 65535) return null;
+  return { ip: m[1] ?? "0.0.0.0", host, container, proto: (m[4] as "tcp" | "udp") ?? "tcp", prefix: m[1] ? `${m[1]}:` : "", suffix: `:${m[3]}${m[4] ? `/${m[4]}` : ""}` };
+}
+
+/** Who holds host port `port` for a line on `ip`: another row of this form, or usedHosts. */
+function holderOf(ip: string, port: number, proto: string, self: HTMLElement): string | null {
+  const any = (x: string) => x === "0.0.0.0" || x === "[::]" || x === "::";
+  const overlap = (other: string) => other === ip || any(other) || any(ip);
+  const rows = [...portList.querySelectorAll<HTMLElement>(".port-row")];
+  for (const [i, row] of rows.entries()) {
+    if (row === self) continue;
+    const m = parsePort(row.querySelector("input")!.value);
+    if (m && m.host === port && m.proto === proto && overlap(m.ip)) return `line ${i + 1} here`;
+  }
+  const u = usedHosts.find((x) => x.port === port && x.proto === proto && overlap(x.ip));
+  return u ? `${u.owner} (${u.ip}:${u.port})` : null;
+}
+
+/** First host port from `from` up that nothing holds, for a new row's suggestion. */
+function freeFrom(from: number, ip: string, self: HTMLElement): number {
+  let p = from;
+  while (p < 65535 && holderOf(ip, p, "tcp", self)) p++;
+  return p;
+}
+
+function addPortRow(value: string): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "port-row";
+  row.innerHTML = `<div class="port-line"><div class="port-field"><input spellcheck="false" autocomplete="off" placeholder="127.0.0.1:8443:443"><span class="port-state"></span></div><button type="button" title="remove this port">×</button></div><div class="port-hint"></div>`;
+  const input = row.querySelector("input")!;
+  input.value = value;
+  input.addEventListener("input", renderPortHints);
+  // several lines pasted at once become several rows
+  input.addEventListener("paste", (e) => {
+    const text = e.clipboardData?.getData("text") ?? "";
+    const lines = text.split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
+    if (lines.length < 2) return;
+    e.preventDefault();
+    input.value = lines[0];
+    let after: HTMLElement = row;
+    for (const line of lines.slice(1)) {
+      const r = addPortRow(line);
+      after.after(r);
+      after = r;
+    }
+    renderPortHints();
+  });
+  row.querySelector("button")!.addEventListener("click", () => {
+    row.remove();
+    renderPortHints();
+  });
+  portList.append(row);
+  return row;
+}
+
 /**
- * openvpn takes its remote and its protocol from the .ovpn file, so those two fields
- * step aside for it and the dialog says where the config goes instead.
+ * Inside each row, on the right: whether its host port is free. When it is not, a line
+ * under the row says who holds it and offers the five ports either side.
+ */
+function renderPortHints(): void {
+  for (const row of portList.querySelectorAll<HTMLElement>(".port-row")) {
+    const input = row.querySelector("input")!;
+    const state = row.querySelector<HTMLElement>(".port-state")!;
+    const hint = row.querySelector<HTMLElement>(".port-hint")!;
+    const line = input.value.trim();
+    const m = line ? parsePort(line) : null;
+    input.classList.toggle("bad", !!line && !m);
+    hint.innerHTML = "";
+    state.className = "port-state";
+    state.title = "";
+    if (!line) {
+      state.textContent = "";
+      continue;
+    }
+    if (!m) {
+      state.textContent = "ip:host:container";
+      state.classList.add("bad");
+      state.title = "write it as [ip:]host:container, e.g. 127.0.0.1:8443:443";
+      continue;
+    }
+    const held = holderOf(m.ip, m.host, m.proto, row);
+    input.classList.toggle("bad", !!held);
+    state.textContent = held ? "in use" : `${m.host} free`;
+    state.classList.add(held ? "bad" : "ok");
+    if (!held) continue;
+    state.title = `used by ${held}`;
+    const chips: string[] = [];
+    for (let p = Math.max(1, m.host - 5); p <= Math.min(65535, m.host + 5); p++) {
+      const by = holderOf(m.ip, p, m.proto, row);
+      const here = p === m.host ? " here" : "";
+      chips.push(
+        by
+          ? `<span class="chip taken${here}" title="used by ${esc(by)}">${p}</span>`
+          : `<button type="button" class="chip${here}" data-port="${p}" title="use ${p}">${p}</button>`,
+      );
+    }
+    hint.innerHTML = `<span class="msg bad">${m.host} is used by ${esc(held)}</span> ${chips.join("")}`;
+    for (const b of hint.querySelectorAll<HTMLButtonElement>("button.chip")) {
+      b.addEventListener("click", () => {
+        input.value = `${m.prefix}${b.dataset.port}${m.suffix}`;
+        renderPortHints();
+      });
+    }
+  }
+}
+
+async function loadUsedPorts(p: ProfileView | null): Promise<void> {
+  try {
+    const r = await api<{ used: UsedPort[] }>("GET", `/api/ports${p ? `?self=${encodeURIComponent(p.id)}` : ""}`);
+    if (editing?.id !== p?.id || !dlg.open) return;
+    usedHosts = r.used;
+  } catch {
+    usedHosts = [];
+  }
+  for (const row of portList.querySelectorAll<HTMLElement>(".port-row")) {
+    const input = row.querySelector("input")!;
+    if (!row.dataset.suggested || input.value !== row.dataset.suggested) continue;
+    input.value = row.dataset.suggested = `127.0.0.1:${freeFrom(18080, "127.0.0.1", row)}:443`;
+  }
+  renderPortHints();
+  followSections();
+}
+
+$("#port-add").addEventListener("click", () => {
+  const row = addPortRow("");
+  const input = row.querySelector("input")!;
+  // the first line of an existing connection keeps the port it already has
+  const keep = portList.children.length === 1 && editing?.httpPort ? editing.httpPort : 0;
+  input.value = `127.0.0.1:${keep || freeFrom(18080, "127.0.0.1", row)}:443`;
+  // a suggestion, not a choice: re-picked when the used ports arrive, unless edited
+  if (!keep) row.dataset.suggested = input.value;
+  renderPortHints();
+  input.focus();
+  input.select();
+});
+
+/** The config text the dialog opened with; Save only sends the box when it differs. */
+let loadedConfig = "";
+
+/**
+ * Fill the config box with the file the connector uses, so an edit starts from what is
+ * there instead of an empty box and a memory of how it went.
+ */
+async function loadConfig(p: ProfileView): Promise<void> {
+  try {
+    const r = await api<{ content: string }>("GET", `/api/file?path=${encodeURIComponent(p.configFile)}`);
+    if (editing?.id !== p.id || !dlg.open) return; // the dialog moved on meanwhile
+    const f = form.elements as unknown as Record<string, HTMLInputElement>;
+    const box = p.type === "openvpn" ? f.ovpnConfig : f.wgConfig;
+    if (box.value) return; // something was typed before the file arrived
+    box.value = r.content;
+    loadedConfig = r.content.trim();
+  } catch (e) {
+    toast(`could not load ${p.configFile}: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * openvpn and wireguard take their remote (and protocol) from the config file, so those
+ * fields step aside for them and the dialog says where the config goes instead.
  */
 function followType(): void {
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
   const ovpn = f.type.value === "openvpn";
-  $("#row-protocol").hidden = ovpn;
+  const wg = f.type.value === "wireguard";
+  const fromFile = ovpn || wg;
+  $("#row-protocol").hidden = fromFile;
   $("#row-ovpnconfig").hidden = !ovpn;
-  f.server.required = !ovpn;
-  f.server.placeholder = ovpn ? "optional — the .ovpn's own remote is used" : "vpn.example.com/group";
+  $("#row-wgconfig").hidden = !wg;
+  // the config file carries the remote / Endpoint, so there is no server to ask for
+  $("#row-server").hidden = fromFile;
+  f.server.required = !fromFile;
   const note = $("#profile-ovpnnote");
-  note.hidden = !ovpn;
+  note.hidden = !fromFile;
   note.textContent = ovpn
-    ? "The config is saved to connector/<name>/openvpn/, mounted into the container, and kept when the connector is regenerated. You can also edit it in the Files tab."
-    : "";
-  followOtp();
+    ? "The config is saved to connector/<name>/conf/connect.ovpn (mode 600), mounted into the container, and kept when the connector is regenerated. You can also edit it in the Files tab."
+    : wg
+      ? "The config is saved to connector/<name>/conf/connect.conf (mode 600), mounted into the container, and kept when the connector is regenerated. wg-quick itself has no login: username, password and the OTP code reach wg-quick as $VPN_USER, $VPN_PASSWORD and $OTP_CODE for your own PreUp/PostUp hooks."
+      : "";
+  followSections();
 }
 
-/** manual OTP only means anything while a code is asked for, and only for openvpn. */
-function followOtp(): void {
+/**
+ * Each section header's checkbox shows or hides the rows under it. manual OTP only
+ * means anything for openvpn.
+ */
+function followSections(): void {
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
-  const row = $("#row-manualotp");
-  row.hidden = f.type.value !== "openvpn";
-  f.manualOtp.disabled = !f.hasOtp.checked;
-  row.classList.toggle("off", !f.hasOtp.checked);
+  $("#creds-fields").hidden = !f.hasCreds.checked;
+  $("#otp-fields").hidden = !f.hasOtp.checked;
+  $("#row-manualotp").hidden = f.type.value !== "openvpn";
 }
 
-interface ConnectorResult { name: string; container: string; dir: string; envFile: string; files: string[]; profile: ProfileView }
+interface ConnectorResult { name: string; container: string; dir: string; connFile: string; files: string[]; profile: ProfileView }
 
-/** Write connector/<name>/{Dockerfile,start.sh} + creds/<name>.env, nothing else. */
+/** Write connector/<name>/Docker/{Dockerfile,entrypoint.sh} + creds/<name>.json, nothing else. */
 async function createConnector(body: Record<string, unknown>): Promise<ProfileView> {
   const made = await api<ConnectorResult>("POST", "/api/connectors", body);
-  toast(`Created connection ${made.name} (container ${made.container}):\n  ${made.files.join("\n  ")}`);
+  // the file list goes to the connection's log; the toast only says it worked
+  toast(`Created ${made.name} — files listed in its log`, "info");
   return made.profile;
 }
 
@@ -496,10 +792,27 @@ form.addEventListener("submit", (e) => {
   e.preventDefault();
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
   const body: Record<string, unknown> = {};
-  for (const k of ["name", "type", "server", "protocol", "container", "user", "password"]) body[k] = f[k].value;
-  if (f.type.value === "openvpn" && f.ovpnConfig.value.trim()) body.ovpnConfig = f.ovpnConfig.value;
+  for (const k of ["name", "type", "protocol", "container"]) body[k] = f[k].value;
+  if (f.type.value === "openconnect") body.server = f.server.value;
+  if (f.hasCreds.checked) {
+    body.user = f.user.value;
+    body.password = f.password.value; // empty = keep the stored one
+  } else {
+    // credential input off: the connection has none, so the stored ones go too
+    body.user = "";
+    body.password = "";
+    body.clearPassword = true;
+  }
+  // only a changed config is sent: an untouched one stays the file it is
+  const changed = (box: HTMLInputElement) => !!box.value.trim() && box.value.trim() !== loadedConfig;
+  if (f.type.value === "openvpn" && changed(f.ovpnConfig)) body.ovpnConfig = f.ovpnConfig.value;
+  if (f.type.value === "wireguard" && changed(f.wgConfig)) body.wgConfig = f.wgConfig.value;
+  // otp mode off drops a stored secret on the server; an empty box keeps it
   body.hasOtp = f.hasOtp.checked;
+  if (f.hasOtp.checked && f.otpSecret.value.trim()) body.otpSecret = f.otpSecret.value.trim();
   body.manualOtp = f.manualOtp.checked;
+  // the lines as typed (the server checks them again); none = nothing published
+  body.publish = [...portList.querySelectorAll("input")].map((i) => i.value.trim()).filter(Boolean);
   const req = editing ? api<ProfileView>("PUT", `/api/profiles/${editing.id}`, body) : createConnector(body);
   req
     .then((p) => {
@@ -512,7 +825,7 @@ form.addEventListener("submit", (e) => {
     .catch((err: Error) => toast(err.message));
 });
 $<HTMLSelectElement>("#profile-form select[name=type]").addEventListener("change", followType);
-$<HTMLInputElement>("#profile-form input[name=hasOtp]").addEventListener("change", followOtp);
+for (const n of ["hasCreds", "hasOtp"]) $<HTMLInputElement>(`#profile-form input[name=${n}]`).addEventListener("change", followSections);
 $("#vpn-new").addEventListener("click", () => openProfileDialog(null));
 
 // ======================================================================= FILES

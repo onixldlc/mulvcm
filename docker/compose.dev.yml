@@ -6,4 +6,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: mulvcm:dev
+    image: localhost/mulvcm:dev
+    environment:
+      # connector builds copy mulvcm-agent out of this locally built image
+      MULVCM_IMAGE: localhost/mulvcm:dev

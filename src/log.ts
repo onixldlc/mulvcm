@@ -29,7 +29,9 @@ export class OutputLog extends EventEmitter {
     const lines = this.text().split("\n");
     for (let i = lines.length - 1; i >= 0; i--) {
       const l = lines[i].trim();
-      if (l && !l.startsWith("[mulvcm] $ ")) return l.slice(0, 300);
+      // MulVCM's own notes ("[mulvcm 12:00:00] $ cmd", "connected", "error: …") are not
+      // what the process said; jobs still write the bare "[mulvcm] " form
+      if (l && !/^\[mulvcm( \d\d:\d\d:\d\d)?\] /.test(l)) return l.slice(0, 300);
     }
     return "";
   }

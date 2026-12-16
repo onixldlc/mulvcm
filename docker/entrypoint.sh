@@ -2,7 +2,7 @@
 set -eu
 
 WS="${WORKSPACE:-/services}"
-# connector/<name>/ holds a Dockerfile + start.sh, creds/<name>.env its credentials
+# connector/<name>/ holds a Dockerfile + mulvcm-agent, creds/<name>.json the connection
 mkdir -p "$DATA_DIR" "$WS/connector" "$WS/creds"
 
 if ! docker version >/dev/null 2>&1; then

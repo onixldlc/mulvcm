@@ -5,8 +5,8 @@
 #   docker logs mulvcm          # prints http://localhost:8080/?t=<token>
 #
 # First start creates ./services/ next to this file:
-#   services/connector/<name>/      Dockerfile + start.sh per connection
-#   services/creds/<name>.env       its credentials
+#   services/connector/<name>/      Dockerfile + entrypoint.sh per connection
+#   services/creds/<name>.json      the connection: settings + credentials
 # and ./data/ (login token, saved connections).
 #
 # Podman does not create missing bind-mount sources, so ./services and ./data must
@@ -26,9 +26,13 @@ services:
       - "8080:8080"
     environment:
       TOKEN: ${TOKEN:-auto}
+      # this image: connector builds copy mulvcm-agent out of it (keep it equal to image:)
+      MULVCM_IMAGE: ghcr.io/onixldlc/mulvcm:latest
       # MulVCM finds the host path of ./services itself; set this only if that fails
       # (e.g. you gave the container a custom hostname)
       # HOST_WORKSPACE: /abs/host/path/to/services
+      # extra names for the connectors' nginx certificate (comma separated, wildcards ok)
+      # CERT_HOSTS: "*.vcm.example.com"
     volumes:
       - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./services:/services

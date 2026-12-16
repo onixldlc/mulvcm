@@ -1,0 +1,11 @@
+# Development only: run MulVCM with NO container engine socket mounted. The UI, the
+# Files tab and connection scaffolding all work; anything that drives docker (Start,
+# Restart, compose jobs) reports "no docker" / 503. From the repo root:
+#   podman compose -f docker/docker-compose.yml -f docker/compose.dev.yml -f docker/compose.nosock.yml up -d --build
+# !override replaces the deploy file's volume list instead of appending to it, so the
+# socket mount is dropped and only services/ and data/ are kept.
+services:
+  mulvcm:
+    volumes: !override
+      - ./services:/services
+      - ./data:/data

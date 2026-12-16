@@ -77,6 +77,9 @@ export async function writeText(rel: string, content: string): Promise<void> {
 /** .env files, keys and VPN configs carry credentials: owner-only. */
 function isSecretFile(abs: string): boolean {
   const b = path.basename(abs);
+  if (/\/conf\/[^/]+\.conf$/.test(abs)) return true; // a wg .conf holds the PrivateKey
+  if (/\/certs\/[^/]+\.key$/.test(abs)) return true; // nginx's private key
+  if (/\/creds\/[^/]+\.json$/.test(abs)) return true; // a connection: password, OTP secret, agent token
   return b === ".env" || b.endsWith(".env") || /\.(key|pem|ovpn|conf\.secret)$/.test(b) || /^id_[a-z0-9]+$/.test(b);
 }
 
@@ -93,7 +96,7 @@ async function matchOwner(abs: string): Promise<void> {
   if (st) await fs.chown(abs, st.uid, st.gid).catch(() => {});
 }
 
-async function mkdirOwned(dir: string): Promise<void> {
+export async function mkdirOwned(dir: string): Promise<void> {
   const first = await fs.mkdir(dir, { recursive: true });
   if (!first || !isRoot) return;
   // chown every directory mkdir just created, top-down
