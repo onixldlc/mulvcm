@@ -11,7 +11,9 @@ One web page (port 8080) for running many VPN connections side by side and using
   connection: **openconnect** (Cisco AnyConnect, GlobalProtect, Juniper, …), **openvpn**,
   which takes a `.ovpn` file — the shape of
   [OpnSOCKS](https://github.com/onixldlc/OpnSOCKS), with nginx added — and
-  **wireguard**, which takes a wg-quick `.conf` and needs no login at all.
+  **wireguard**, which takes a wg-quick `.conf` and needs no login at all, and
+  **ipsec** (strongSwan), which takes a `swanctl.conf` — IKEv1/IKEv2 gateways such as
+  FortiGate dial-up IPsec, which openconnect cannot speak.
 - **nginx sidecars**: a reverse proxy *inside* each VPN's network, so nginx reaches Kibana &
   co. directly (nginx can't proxy through SOCKS). Config edited, `nginx -t`-checked and
   hot-reloaded from the **Proxies** tab.
@@ -52,7 +54,8 @@ data/                            ← login token, saved connections
 services/                        ← everything MulVCM writes for you
   connector/<name>/              ← Dockerfile + entrypoint.sh per connection
   connector/<name>/nginx/        ← your nginx config    (default.conf kept current only while unedited)
-  connector/<name>/conf/         ← connect.ovpn (openvpn) or connect.conf (wireguard),
+  connector/<name>/conf/         ← connect.ovpn (openvpn), connect.conf (wireguard) or
+                                   swanctl.conf (ipsec),
                                    never regenerated
   creds/<name>.json              ← the connection: settings + credentials (mode 600)
   certs/                         ← nginx's self-signed certificate, one for all connectors
@@ -79,10 +82,10 @@ SELinux hosts may need `:z` on the mounts.
 Only **VPNs** and **Files** are live right now; Proxies and Compose are parked while the
 connector flow is being rebuilt.
 
-1. **VPNs → + New**: Name, **VPN type** (openconnect, openvpn or wireguard), Server and
+1. **VPNs → + New**: Name, **VPN type** (openconnect, openvpn, wireguard or ipsec), Server and
    Protocol (openconnect only), the **OpenVPN config** (openvpn only — the `.ovpn` or
    base64 of it), the **WireGuard config** (wireguard only — the `.conf` or base64 of
-   it), Container name (empty = `VPN-<name>`), **Credential** (username + password) and
+   it), the **IPsec config** (ipsec only — the `swanctl.conf` or base64 of it), Container name (empty = `VPN-<name>`), **Credential** (username + password) and
    **OTP** (a one-time code, optionally generated from a secret; for openvpn also
    **manual OTP**).
    The name is shown the way you type it (`Corp-VPN`), while `<name>` below is its
@@ -203,7 +206,8 @@ openconnect or openvpn settings, and switching the type drops the old section:
 | `otp.secret` | only with OTP on; TOTP seed (base32) the agent makes codes from |
 | `otp.manual` | openvpn only: the code goes next to the password (`pw123456`) |
 | `openvpn` | `{ "config": "", "extraArgs": "" }` — empty config = first `*.ovpn` in `conf/` |
-| `wireguard` | `{ "config": "" }` — empty config = first `*.conf` in `conf/` |
+| `wireguard` | `{ "config": "" }` — empty config = first `*.conf` in `conf/` other than `swanctl.conf` |
+| `ipsec` | `{ "config": "" }` — empty config = `conf/swanctl.conf` |
 | `verbose` | client debug output (`-v`) in the session log |
 | `agent.token` | bearer token for the agent's API; generated, keep it secret |
 | `ports.http` | host port MulVCM picked for nginx (published on `127.0.0.1`, container `443`); absent when `ports.publish` is set |
@@ -430,8 +434,8 @@ config that is there; you can also drop a file in the folder or edit it in the F
 Editing a connection opens the dialog with that config loaded into the box, and Save
 writes it back to the same file only when you changed it.
 
-openvpn only reads `*.ovpn` from `conf/` and wireguard only `*.conf`, so switching a
-connection's type never picks up the other one's file.
+openvpn only reads `*.ovpn` from `conf/`, ipsec only `swanctl.conf`, and wireguard any
+other `*.conf`, so switching a connection's type never picks up the other one's file.
 
 Connectors made before `conf/` kept the config in `openvpn/` or `wireguard/`. MulVCM
 moves those files into `conf/` at start (the config itself renamed to `connect.ovpn` /
@@ -476,6 +480,80 @@ on, `$OTP_CODE` (typed, or generated from the secret) in its environment, so
 - IPv6 `Address`/`AllowedIPs` (`::/0`) need IPv6 enabled on the container's network,
   otherwise `wg-quick up` fails; drop the v6 parts from the `.conf` if it is not.
 - There is no Server field: the `.conf`'s `Endpoint` is what is dialled.
+
+### ipsec
+
+For IPsec gateways (IKEv1 or IKEv2) — FortiGate dial-up IPsec, strongSwan / libreswan
+servers, most firewalls — through **strongSwan**. Paste a `swanctl.conf` (or base64 of
+it): `connections { }` with at least one `children { }`, plus `secrets { }` with the
+pre-shared key. It is saved to `connector/<name>/conf/swanctl.conf`, **mode 600** (the PSK
+is in it), kept on every regeneration and mounted read-only on `/etc/mulvcm/conf`; text
+without `connections { … children { … } }` is refused before anything is written.
+
+The agent runs `charon` (the IKE daemon) itself — no `ipsec` starter, no systemd — and
+logs it into the session log. It writes a staged file that `include`s yours, loads it
+with `swanctl --load-all`, and initiates every `connections.<conn>.children.<child>` it
+finds (one already up from `start_action = start` is left alone). **Up** = every child SA
+`INSTALLED`; the address shown is the virtual IP the gateway assigned (Mode Config,
+`vips = 0.0.0.0`). A child SA that disappears is a lost tunnel, like any other type.
+
+**Credential and OTP.** Optional, like the other types. With a username set, the agent
+adds one EAP secret to the staged file (`id` = username, `secret` = password, with OTP on
+followed by the code — typed, or generated from the secret), so the username/password do
+not have to live in the pasted file; the code is removed from the staged file as soon as
+charon has loaded it. Leave Credential off when your `secrets { }` already has them.
+
+A FortiClient "IPsec VPN" profile (IKEv2, pre-shared key, EAP "Save login", Mode Config,
+DH 19, the screens with Phase 1 / Phase 2) looks like this:
+
+```
+connections {
+  forti {
+    version = 2                          # IKE: Version 2
+    remote_addrs = 203.0.113.9           # Remote Gateway
+    proposals = aes128-sha256-ecp256, aes256-sha256-ecp256   # Phase 1; DH 19 = ecp256
+    rekey_time = 86400s                  # Phase 1 Key Life
+    dpd_delay = 30s                      # Dead Peer Detection
+    vips = 0.0.0.0                       # Address Assignment: Mode Config
+    local-1 {
+      auth = psk                         # Authentication Method: Pre-shared key
+      id = STT-02                        # Local ID
+    }
+    local-2 {
+      auth = eap-mschapv2                # Authentication (EAP); username/password from Credential
+      eap_id = alice
+    }
+    remote {
+      auth = psk
+    }
+    children {
+      forti {
+        remote_ts = 0.0.0.0/0            # or the subnets behind the gateway
+        esp_proposals = aes128-sha256-ecp256, aes256-sha256-ecp256  # Phase 2 + PFS DH 19
+        rekey_time = 43200s              # Phase 2 Key Life (seconds)
+      }
+    }
+  }
+}
+secrets {
+  ike-1 {
+    secret = "the pre-shared key"
+  }
+}
+```
+
+NAT Traversal is automatic (UDP 500, moving to 4500 when a NAT is seen); Replay Detection
+is on by default. **Not verified against a real FortiGate yet:** whether it wants PSK then
+EAP as two rounds (`local-1` + `local-2`, above) or a single `local { auth = eap-… }`, and
+which EAP method (`eap-mschapv2` is the common one) depends on the gateway; the session
+log shows charon's side of the negotiation. EAP methods come from
+`libcharon-extra-plugins`, which the image installs.
+
+- The container needs the host kernel's IPsec (xfrm) support, present on normal Linux
+  hosts; `cap_add: NET_ADMIN` (already set) lets charon install the SAs and routes.
+- No Server field: `remote_addrs` in the file is what is dialled.
+- `swanctl` is in the container for anything by hand:
+  `docker exec VPN-<name> swanctl --list-sas`.
 
 ## Credentials and one-time codes
 

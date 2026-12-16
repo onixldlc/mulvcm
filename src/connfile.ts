@@ -39,6 +39,8 @@ export interface ConnFile {
   openvpn?: { config?: string; extraArgs?: string };
   /** config: a path in the container; empty = the first *.conf in connector/<name>/conf/ */
   wireguard?: { config?: string };
+  /** config: a path in the container; empty = the first *.conf (swanctl.conf) in connector/<name>/conf/ */
+  ipsec?: { config?: string };
   /** bearer token MulVCM uses for the agent's API */
   agent: { token: string };
   /**
@@ -72,7 +74,7 @@ export function newAgentToken(): string {
 }
 
 function vpnType(v: unknown): VpnType {
-  return v === "openvpn" || v === "wireguard" ? v : "openconnect";
+  return v === "openvpn" || v === "wireguard" || v === "ipsec" ? v : "openconnect";
 }
 
 /** A parsed connection file, or null when it is missing or is not one. */
@@ -132,6 +134,8 @@ export function tidy(c: ConnFile): ConnFile {
     };
   } else if (c.type === "openvpn") {
     out.openvpn = { config: c.openvpn?.config ?? "", extraArgs: c.openvpn?.extraArgs ?? "" };
+  } else if (c.type === "ipsec") {
+    out.ipsec = { config: c.ipsec?.config ?? "" };
   } else {
     out.wireguard = { config: c.wireguard?.config ?? "" };
   }

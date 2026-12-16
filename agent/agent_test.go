@@ -573,3 +573,124 @@ func must[T any](v T, err error) T {
 	}
 	return v
 }
+
+const fakeCharon = `#!/bin/sh
+touch "$FAKE/charon_up"
+trap 'rm -f "$FAKE/charon_up"; exit 0' TERM INT
+echo "charon: 00[DMN] Starting IKE charon daemon (strongSwan 5.9.x)"
+while :; do sleep 0.1; done
+`
+
+const fakeSwanctl = `#!/bin/sh
+[ -f "$FAKE/charon_up" ] || { echo "connecting to 'unix:///var/run/charon.vici' failed"; exit 1; }
+case "$1" in
+  --stats) exit 0 ;;
+  --load-all) cp "$3" "$FAKE/staged_at_load"; echo "loaded connection 'forti'"; exit 0 ;;
+  --initiate)
+    if [ -f "$FAKE/authfail" ]; then echo "[IKE] received AUTHENTICATION_FAILED notify error"; echo "initiate failed: establishing CHILD_SA 'forti' failed"; exit 1; fi
+    touch "$FAKE/sa_$5"; echo "[IKE] IKE_SA forti[1] established"; echo "initiate completed successfully"; exit 0 ;;
+  --list-sas)
+    for f in "$FAKE"/sa_*; do
+      [ -f "$f" ] || continue
+      echo "forti: #1, ESTABLISHED, IKEv2, 0123_i* 4567_r, rekeying in 23 hours"
+      echo "  local  'STT-02' @ 192.168.1.2[4500] [10.212.134.7]"
+      echo "  remote '203.0.113.9' @ 203.0.113.9[4500]"
+      echo "  $(basename "$f" | cut -c4-): #1, reqid 1, INSTALLED, TUNNEL-in-UDP, ESP:AES_CBC-128/HMAC_SHA2_256_128/ECP_256"
+    done ;;
+  --terminate) rm -f "$FAKE"/sa_*; echo "terminate completed successfully" ;;
+esac
+exit 0
+`
+
+const swanConf = `# FortiGate dial-up, IKEv2
+connections {
+  forti {
+    version = 2
+    remote_addrs = 203.0.113.9
+    proposals = aes128-sha256-ecp256, aes256-sha256-ecp256
+    vips = 0.0.0.0
+    local-1 { auth = psk
+      id = STT-02 }
+    remote { auth = psk }
+    children {
+      forti { esp_proposals = aes128-sha256-ecp256 }   # phase 2
+      # off { }
+    }
+  }
+}
+secrets { ike-1 { secret = "psk" } }
+`
+
+func TestSwanctlParse(t *testing.T) {
+	got := swanctlChildren(swanConf + "\nconnections { b { children { c1 { } c2 { } } } }\n")
+	if want := [][2]string{{"forti", "forti"}, {"b", "c1"}, {"b", "c2"}}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("children = %v", got)
+	}
+	st := stageSwanctl("/etc/mulvcm/conf/swanctl.conf", &Auth{User: `al"ice`, Password: `p\w`}, "123456")
+	if !strings.Contains(st, "include /etc/mulvcm/conf/swanctl.conf\n") || !strings.Contains(st, `id = "al\"ice"`) || !strings.Contains(st, `secret = "p\\w123456"`) {
+		t.Fatalf("staged:\n%s", st)
+	}
+	if st := stageSwanctl("/x.conf", &Auth{}, ""); strings.Contains(st, "secrets") {
+		t.Fatalf("no user must add no secret:\n%s", st)
+	}
+	if !childInstalled("  forti: #1, reqid 1, INSTALLED, TUNNEL", "forti") || childInstalled("  forti: #1, reqid 1, REKEYING", "forti") {
+		t.Fatal("childInstalled")
+	}
+}
+
+func TestIPsecOTPFlowAndDrop(t *testing.T) {
+	h := newHarness(t, map[string]any{
+		"type": "ipsec",
+		"auth": map[string]string{"user": "alice", "password": "pw"},
+		"otp":  map[string]any{"enabled": true},
+	})
+	bin := filepath.Dir(must(exec.LookPath("openconnect")))
+	_ = os.WriteFile(filepath.Join(bin, "charon"), []byte(fakeCharon), 0o755)
+	_ = os.WriteFile(filepath.Join(bin, "swanctl"), []byte(fakeSwanctl), 0o755)
+	_ = os.WriteFile(filepath.Join(h.paths.ConfDir, "swanctl.conf"), []byte(swanConf), 0o600)
+
+	if _, st := h.call("POST", "/up", ""); st.State != StateNeedsOTP {
+		t.Fatalf("up: %+v", st)
+	}
+	_, st := h.call("POST", "/otp", `{"code":"654321"}`)
+	if st.State != StateUp || st.IP != "10.212.134.7" {
+		t.Fatalf("otp: %+v", st)
+	}
+	loaded := h.read("staged_at_load")
+	if !strings.Contains(loaded, "include "+filepath.Join(h.paths.ConfDir, "swanctl.conf")) || !strings.Contains(loaded, `secret = "pw654321"`) {
+		t.Fatalf("loaded:\n%s", loaded)
+	}
+	if b, _ := os.ReadFile(filepath.Join(h.paths.StateDir, "swanctl.conf")); strings.Contains(string(b), "654321") {
+		t.Fatal("the one-time code stayed on disk after loading")
+	}
+	// the SA goes away by itself: lost
+	_ = os.Remove(filepath.Join(h.fake, "sa_forti"))
+	select {
+	case <-h.s.Dead():
+	case <-time.After(3 * time.Second):
+		t.Fatalf("drop not noticed: %+v", h.s.Status())
+	}
+
+	// a rejected login is reported as such, and charon does not stay behind
+	h2 := newHarness(t, map[string]any{"type": "ipsec", "otp": map[string]any{"enabled": false}})
+	_ = os.WriteFile(filepath.Join(h2.paths.ConfDir, "swanctl.conf"), []byte(swanConf), 0o600)
+	_ = os.WriteFile(filepath.Join(h2.fake, "authfail"), nil, 0o644)
+	if _, st := h2.call("POST", "/up", ""); st.State != StateFailed || !strings.Contains(st.Error, "authentication failed") {
+		t.Fatalf("auth fail: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(h2.fake, "charon_up")); err == nil {
+		t.Fatal("charon left running after a failed connect")
+	}
+}
+
+func TestWireGuardSkipsSwanctl(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "swanctl.conf"), []byte(swanConf), 0o600)
+	if f, err := findConf("", dir, ".conf"); err == nil {
+		t.Fatalf("wireguard picked %s", f)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "connect.conf"), []byte("[Interface]\n"), 0o600)
+	if f, _ := findConf("", dir, ".conf"); filepath.Base(f) != "connect.conf" {
+		t.Fatalf("wireguard picked %s", f)
+	}
+}

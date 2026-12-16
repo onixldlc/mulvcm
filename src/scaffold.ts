@@ -55,6 +55,8 @@ export interface ConnectorInput {
   ovpnConfig?: string;
   /** wireguard: the wg-quick .conf itself or base64 of it, saved as conf/connect.conf. */
   wgConfig?: string;
+  /** ipsec: the swanctl.conf itself (connections { } + secrets { }) or base64 of it, saved as conf/swanctl.conf. */
+  ipsecConfig?: string;
   /** openvpn: the one-time code goes next to the password, in one attempt. */
   manualOtp?: boolean;
   server?: string;
@@ -123,6 +125,9 @@ const CLIENT: Record<VpnType, { label: string; packages: string; conf?: string }
   openvpn: { label: "openvpn", packages: "openvpn iptables", conf: "connect.ovpn" },
   // wireguard-go is the fallback for hosts without the wireguard kernel module
   wireguard: { label: "wireguard", packages: "wireguard-tools wireguard-go openresolv iptables", conf: "connect.conf" },
+  // charon (the IKE daemon) run by the agent itself, driven with swanctl; the extra
+  // plugins carry EAP (mschapv2, identity, …) that FortiGate / Windows-style gateways use
+  ipsec: { label: "strongSwan IPsec", packages: "strongswan-swanctl strongswan-charon libcharon-extra-plugins libstrongswan-extra-plugins iptables", conf: "swanctl.conf" },
 };
 
 function dockerfile(name: string, container: string, type: VpnType): string {
@@ -135,7 +140,7 @@ function dockerfile(name: string, container: string, type: VpnType): string {
 #   nginx/                your own config, mounted at run time (never baked in)${
     c.conf
       ? `
-#   conf/${c.conf.padEnd(15)} your ${type === "openvpn" ? ".ovpn" : "wg .conf"}, mounted at run time (never baked in)`
+#   conf/${c.conf.padEnd(15)} your ${type === "openvpn" ? ".ovpn" : type === "ipsec" ? "swanctl.conf" : "wg .conf"}, mounted at run time (never baked in)`
       : ""
   }
 #
@@ -360,7 +365,11 @@ function serviceBlock(c: Conn): string {
             ? `
       # the wg .conf you were handed (conf/connect.conf)
       - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
-            : ""
+            : c.type === "ipsec"
+              ? `
+      # the swanctl.conf you were handed (conf/swanctl.conf)
+      - ./${CONNECTOR_DIR}/${c.name}/${CONF_DIR}:${CONF_MOUNT}:ro`
+              : ""
       }${sysctls.length ? `\n    sysctls:\n${sysctls.map((x) => `      - ${x}`).join("\n")}` : ""}
 ${
       PROXY_TUN
@@ -625,13 +634,20 @@ export async function writeOvpnConfig(name: string, text: string): Promise<strin
 
 /**
  * The config a connector of this type actually uses: the first *.ovpn (openvpn) or
- * *.conf (wireguard) in conf/, the same file the agent picks. "" when there is none.
+ * *.conf (wireguard) in conf/, or conf/swanctl.conf (ipsec) — the same file the agent picks. "" when there is none.
  */
 export function configFileOf(name: string, type: VpnType): string {
   if (type === "openconnect") return "";
-  const ext = type === "openvpn" ? /\.ovpn$/i : /\.conf$/i;
+  // ipsec reads swanctl.conf only and wireguard skips it (both are *.conf), the same
+  // rule as the agent, so a type switch never picks up the other type's file
+  const pick =
+    type === "openvpn"
+      ? (e: string) => /\.ovpn$/i.test(e)
+      : type === "ipsec"
+        ? (e: string) => e.toLowerCase() === "swanctl.conf"
+        : (e: string) => /\.conf$/i.test(e) && e.toLowerCase() !== "swanctl.conf";
   try {
-    const f = fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).sort().find((e) => ext.test(e));
+    const f = fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).sort().find(pick);
     return f ? `${CONNECTOR_DIR}/${name}/${CONF_DIR}/${f}` : "";
   } catch {
     return "";
@@ -697,24 +713,45 @@ export async function writeWgConfig(name: string, text: string): Promise<string>
   return rel;
 }
 
-/** true when a connector already has a .conf in its conf/ folder. */
+/** true when a connector already has a wireguard .conf in its conf/ folder. */
 export function hasWgConfig(name: string): boolean {
-  try {
-    return fsSync.readdirSync(resolveSafe(`${CONNECTOR_DIR}/${name}/${CONF_DIR}`)).some((f) => /\.conf$/i.test(f));
-  } catch {
-    return false;
+  return configFileOf(name, "wireguard") !== "";
+}
+
+/** A swanctl.conf declares connections { … children { … } … }. */
+function looksLikeSwanctl(text: string): boolean {
+  return /(^|\s)connections\s*\{/.test(text) && /(^|\s)children\s*\{/.test(text);
+}
+
+/** The swanctl.conf as it should be written: the file itself or base64 of it. */
+export function normalizeIpsecConfig(text: string): string {
+  const body = text.replace(/\r\n/g, "\n").trim();
+  if (looksLikeSwanctl(body)) return body;
+  const packed = body.replace(/\s+/g, "");
+  const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(packed) ? Buffer.from(packed, "base64").toString("utf8") : "";
+  if (!looksLikeSwanctl(decoded)) {
+    throw new HttpError(400, "that is neither a swanctl.conf nor base64 of one (needs connections { <name> { … children { <name> { … } } } })");
   }
+  return decoded.replace(/\r\n/g, "\n").trim();
+}
+
+/** Into the .conf the connector already uses, else conf/swanctl.conf; mode 600 (it holds the PSK). */
+export async function writeIpsecConfig(name: string, text: string): Promise<string> {
+  const rel = `${CONNECTOR_DIR}/${name}/${CONF_DIR}/swanctl.conf`;
+  await writeText(rel, `${normalizeIpsecConfig(text)}\n`);
+  return rel;
 }
 
 /** VPN type from a form; anything unknown is openconnect. */
 function vpnType(v: string | undefined): VpnType {
-  return v === "openvpn" || v === "wireguard" ? v : "openconnect";
+  return v === "openvpn" || v === "wireguard" || v === "ipsec" ? v : "openconnect";
 }
 
 /** Checks that need no disk: a bad config or secret stops a save before any write. */
 function validate(type: VpnType, input: ConnectorInput): string {
   if (type === "openvpn" && input.ovpnConfig?.trim()) normalizeOvpnConfig(input.ovpnConfig);
   if (type === "wireguard" && input.wgConfig?.trim()) normalizeWgConfig(input.wgConfig);
+  if (type === "ipsec" && input.ipsecConfig?.trim()) normalizeIpsecConfig(input.ipsecConfig);
   // a secret only counts while OTP is on
   return input.hasOtp !== false && input.otpSecret?.trim() ? normalizeOtpSecret(input.otpSecret) : "";
 }
@@ -723,6 +760,7 @@ function validate(type: VpnType, input: ConnectorInput): string {
 async function writeConfig(name: string, type: VpnType, input: ConnectorInput): Promise<string[]> {
   if (type === "openvpn" && input.ovpnConfig?.trim()) return [await writeOvpnConfig(name, input.ovpnConfig)];
   if (type === "wireguard" && input.wgConfig?.trim()) return [await writeWgConfig(name, input.wgConfig)];
+  if (type === "ipsec" && input.ipsecConfig?.trim()) return [await writeIpsecConfig(name, input.ipsecConfig)];
   return [];
 }
 

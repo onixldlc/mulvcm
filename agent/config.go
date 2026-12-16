@@ -20,6 +20,7 @@ type Config struct {
 	OpenConnect *OpenConnect `json:"openconnect,omitempty"`
 	OpenVPN     *OpenVPN     `json:"openvpn,omitempty"`
 	WireGuard   *WireGuard   `json:"wireguard,omitempty"`
+	IPsec       *IPsec       `json:"ipsec,omitempty"`
 	Agent       AgentConf    `json:"agent"`
 	Verbose     bool         `json:"verbose,omitempty"`
 	// ping or curl through the tunnel; misses in a row = tunnel lost (keepalive.go)
@@ -130,7 +131,7 @@ func parseConfig(b []byte) (*Config, error) {
 		return nil, fmt.Errorf("connection config: %w", err)
 	}
 	switch c.Type {
-	case "openconnect", "openvpn", "wireguard":
+	case "openconnect", "openvpn", "wireguard", "ipsec":
 	case "":
 		c.Type = "openconnect"
 	default:
@@ -151,6 +152,9 @@ func parseConfig(b []byte) (*Config, error) {
 	if c.WireGuard == nil {
 		c.WireGuard = &WireGuard{}
 	}
+	if c.IPsec == nil {
+		c.IPsec = &IPsec{}
+	}
 	return &c, nil
 }
 
@@ -163,6 +167,11 @@ func (c *Config) manualOTP() bool {
 func (c *Config) unattended() bool {
 	return !c.OTP.Enabled || c.OTP.Secret != ""
 }
+
+// swanctlName is ipsec's config in the conf folder. wireguard also reads *.conf, so
+// ipsec takes this one name only and wireguard skips it: switching a connection's type
+// never picks up the other type's file.
+const swanctlName = "swanctl.conf"
 
 // findConf is the config a driver uses: the explicit path, else the first file with
 // ext in the conf folder (sorted, the same pick MulVCM shows in its dialog).
@@ -179,7 +188,8 @@ func findConf(explicit, dir, ext string) (string, error) {
 	}
 	var names []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ext) {
+		// swanctl.conf is ipsec's (ipsecConf), never a wireguard config
+		if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ext) && !strings.EqualFold(e.Name(), swanctlName) {
 			names = append(names, e.Name())
 		}
 	}

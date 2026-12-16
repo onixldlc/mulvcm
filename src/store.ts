@@ -4,8 +4,8 @@ import path from "node:path";
 import { DATA_DIR } from "./config.js";
 import { HttpError } from "./util.js";
 
-/** openconnect (Cisco/GlobalProtect/…), an OpenVPN client with a .ovpn config, or WireGuard with a wg .conf. */
-export type VpnType = "openconnect" | "openvpn" | "wireguard";
+/** openconnect (Cisco/GlobalProtect/…), an OpenVPN client with a .ovpn config, WireGuard with a wg .conf, or strongSwan IPsec with a swanctl.conf. */
+export type VpnType = "openconnect" | "openvpn" | "wireguard" | "ipsec";
 
 export interface Profile {
   id: string;
@@ -71,7 +71,7 @@ const DEFAULTS: Omit<Profile, "id"> = {
 
 const STRING_KEYS = ["name", "container", "server", "protocol", "user", "authgroup", "servercert", "extraArgs", "connFile"] as const;
 /** Free-text fields with a fixed set of values. */
-const ENUM_KEYS = { type: ["openconnect", "openvpn", "wireguard"] } as const;
+const ENUM_KEYS = { type: ["openconnect", "openvpn", "wireguard", "ipsec"] } as const;
 const BOOL_KEYS = ["hasOtp", "manualOtp", "verbose", "autoStart", "autoRestart", "autoTrustCert"] as const;
 
 export function publicProfile(p: Profile): PublicProfile {

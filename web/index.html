@@ -139,6 +139,7 @@
           <option value="openconnect">openconnect (Cisco AnyConnect, GlobalProtect, …)</option>
           <option value="openvpn">openvpn (.ovpn config file)</option>
           <option value="wireguard">wireguard (wg-quick .conf file)</option>
+          <option value="ipsec">ipsec (strongSwan swanctl.conf — IKEv1/v2, FortiGate, …)</option>
         </select>
       </label>
       <label id="row-server">Server <input name="server" placeholder="vpn.example.com/group" required></label>
@@ -162,6 +163,10 @@
       <label id="row-wgconfig">WireGuard config
         <textarea name="wgConfig" rows="6" spellcheck="false" autocomplete="off"
           placeholder="paste the .conf ([Interface] + [Peer]) here, or its base64 — saved to connector/&lt;name&gt;/conf/connect.conf"></textarea>
+      </label>
+      <label id="row-ipsecconfig">IPsec config
+        <textarea name="ipsecConfig" rows="6" spellcheck="false" autocomplete="off"
+          placeholder="paste the swanctl.conf here (connections { … } + secrets { … }), or its base64 — saved to connector/&lt;name&gt;/conf/swanctl.conf"></textarea>
       </label>
       <div class="row-head">
         <span>Credential</span>

@@ -352,6 +352,8 @@ func (s *Session) newDriver(cfg *Config) Driver {
 		return &ovpnDriver{s: s, cfg: cfg}
 	case "wireguard":
 		return &wgDriver{s: s, cfg: cfg}
+	case "ipsec":
+		return &ipsecDriver{s: s, cfg: cfg}
 	default:
 		return &ocDriver{s: s, cfg: cfg}
 	}
@@ -364,6 +366,8 @@ func setDriverConfig(d Driver, cfg *Config) {
 	case *ovpnDriver:
 		d.cfg = cfg
 	case *wgDriver:
+		d.cfg = cfg
+	case *ipsecDriver:
 		d.cfg = cfg
 	}
 }

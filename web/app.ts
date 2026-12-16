@@ -25,7 +25,7 @@ interface SessionInfo {
   nextRestartAt: number | null;
 }
 
-type VpnKind = "openconnect" | "openvpn" | "wireguard";
+type VpnKind = "openconnect" | "openvpn" | "wireguard" | "ipsec";
 
 interface ProfileView {
   id: string;
@@ -44,6 +44,8 @@ interface ProfileView {
   ovpnConfig: boolean;
   /** wireguard: a .conf is already in connector/<name>/conf/ */
   wgConfig: boolean;
+  /** ipsec: a swanctl.conf is already in connector/<name>/conf/ */
+  ipsecConfig: boolean;
   /** the config file in use (conf/connect.ovpn or conf/connect.conf), "" when none */
   configFile: string;
   verbose: boolean;
@@ -387,7 +389,7 @@ function renderVpnHead(p: ProfileView): void {
     }),
   );
   const bits = [
-    // openvpn / wireguard dial what their config file says, so they have no server
+    // openvpn / wireguard / ipsec dial what their config file says, so they have no server
     p.type === "openconnect" ? `<span>server <b>${esc(p.server)}</b></span>` : "",
     p.type === "openconnect" ? `<span>openconnect <b>${esc(p.protocol)}</b></span>` : `<span>${p.type}</span>`,
     `<span>in <b>${esc(p.container)}</b></span>`,
@@ -539,7 +541,7 @@ function openProfileDialog(p: ProfileView | null): void {
   note.hidden = !p?.connFile;
   note.textContent = p?.connFile ? `Saved in ${p.connFile} — this form edits that file (you can also edit it in Files).` : "";
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
-  const v = p ?? { name: "", type: "openconnect" as VpnKind, server: "", protocol: "anyconnect", container: "", user: "", hasOtp: true, manualOtp: true, ovpnConfig: false, wgConfig: false, configFile: "", hasPassword: false, hasOtpSecret: false };
+  const v = p ?? { name: "", type: "openconnect" as VpnKind, server: "", protocol: "anyconnect", container: "", user: "", hasOtp: true, manualOtp: true, ovpnConfig: false, wgConfig: false, ipsecConfig: false, configFile: "", hasPassword: false, hasOtpSecret: false };
   for (const k of ["name", "type", "server", "protocol", "container", "user"] as const) f[k].value = v[k];
   // a new connection starts with credentials on; an existing one shows what it has
   f.hasCreds.checked = !p || !!v.user || v.hasPassword;
@@ -551,6 +553,10 @@ function openProfileDialog(p: ProfileView | null): void {
   f.ovpnConfig.placeholder = v.ovpnConfig
     ? "a config is already in place — paste a new .ovpn (or its base64) to replace it"
     : "paste the .ovpn here, or its base64 — saved to connector/<name>/conf/connect.ovpn";
+  f.ipsecConfig.value = "";
+  f.ipsecConfig.placeholder = v.ipsecConfig
+    ? "a config is already in place — paste a new swanctl.conf (or its base64) to replace it"
+    : "paste the swanctl.conf here (connections { … } + secrets { … }), or its base64 — saved to connector/<name>/conf/swanctl.conf";
   f.wgConfig.value = "";
   f.wgConfig.placeholder = v.wgConfig
     ? "a config is already in place — paste a new .conf (or its base64) to replace it"
@@ -744,7 +750,7 @@ async function loadConfig(p: ProfileView): Promise<void> {
     const r = await api<{ content: string }>("GET", `/api/file?path=${encodeURIComponent(p.configFile)}`);
     if (editing?.id !== p.id || !dlg.open) return; // the dialog moved on meanwhile
     const f = form.elements as unknown as Record<string, HTMLInputElement>;
-    const box = p.type === "openvpn" ? f.ovpnConfig : f.wgConfig;
+    const box = p.type === "openvpn" ? f.ovpnConfig : p.type === "ipsec" ? f.ipsecConfig : f.wgConfig;
     if (box.value) return; // something was typed before the file arrived
     box.value = r.content;
     loadedConfig = r.content.trim();
@@ -761,10 +767,12 @@ function followType(): void {
   const f = form.elements as unknown as Record<string, HTMLInputElement>;
   const ovpn = f.type.value === "openvpn";
   const wg = f.type.value === "wireguard";
-  const fromFile = ovpn || wg;
+  const ipsec = f.type.value === "ipsec";
+  const fromFile = ovpn || wg || ipsec;
   $("#row-protocol").hidden = fromFile;
   $("#row-ovpnconfig").hidden = !ovpn;
   $("#row-wgconfig").hidden = !wg;
+  $("#row-ipsecconfig").hidden = !ipsec;
   // the config file carries the remote / Endpoint, so there is no server to ask for
   $("#row-server").hidden = fromFile;
   f.server.required = !fromFile;
@@ -774,7 +782,9 @@ function followType(): void {
     ? "The config is saved to connector/<name>/conf/connect.ovpn (mode 600), mounted into the container, and kept when the connector is regenerated. You can also edit it in the Files tab."
     : wg
       ? "The config is saved to connector/<name>/conf/connect.conf (mode 600), mounted into the container, and kept when the connector is regenerated. wg-quick itself has no login: username, password and the OTP code reach wg-quick as $VPN_USER, $VPN_PASSWORD and $OTP_CODE for your own PreUp/PostUp hooks."
-      : "";
+      : ipsec
+        ? "The swanctl.conf is saved to connector/<name>/conf/swanctl.conf (mode 600 — it holds the PSK), mounted into the container, and kept when the connector is regenerated. Username / password, when set, are added as an EAP secret (with OTP on, the code goes after the password); leave them off when the file has its own secrets."
+        : "";
   followSections();
 }
 
@@ -820,6 +830,7 @@ form.addEventListener("submit", (e) => {
   const changed = (box: HTMLInputElement) => !!box.value.trim() && box.value.trim() !== loadedConfig;
   if (f.type.value === "openvpn" && changed(f.ovpnConfig)) body.ovpnConfig = f.ovpnConfig.value;
   if (f.type.value === "wireguard" && changed(f.wgConfig)) body.wgConfig = f.wgConfig.value;
+  if (f.type.value === "ipsec" && changed(f.ipsecConfig)) body.ipsecConfig = f.ipsecConfig.value;
   // otp mode off drops a stored secret on the server; an empty box keeps it
   body.hasOtp = f.hasOtp.checked;
   if (f.hasOtp.checked && f.otpSecret.value.trim()) body.otpSecret = f.otpSecret.value.trim();

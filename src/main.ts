@@ -81,6 +81,7 @@ function profileView(id: string) {
   const slug = eff.connFile ? slugOf(eff.connFile) : "";
   const ovpnConfig = eff.type === "openvpn" && !!slug && hasOvpnConfig(slug);
   const wgConfig = eff.type === "wireguard" && !!slug && hasWgConfig(slug);
+  const ipsecConfig = eff.type === "ipsec" && !!slug && configFileOf(slug, "ipsec") !== "";
   // like the password: the UI learns that a secret is stored, never the secret
   const hasOtpSecret = !!eff.connFile && !!readConnSync(eff.connFile)?.otp.secret;
   // where the dialog loads the config from, so an edit starts from what is there
@@ -90,7 +91,7 @@ function profileView(id: string) {
   const publish = conn?.ports.publish ?? null;
   const httpPort = conn?.ports.http ?? 0;
   const keepalive = conn?.keepalive ?? null;
-  return { ...publicProfile(eff), ovpnConfig, wgConfig, configFile, hasOtpSecret, publish, httpPort, keepalive, session: vpn.info(id) };
+  return { ...publicProfile(eff), ovpnConfig, wgConfig, ipsecConfig, configFile, hasOtpSecret, publish, httpPort, keepalive, session: vpn.info(id) };
 }
 
 /** creds/<name>.json — the file a connection is generated from. */
