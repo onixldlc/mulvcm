@@ -330,8 +330,11 @@ function serviceBlock(c: Conn): string {
     // wg-quick sets this for a full tunnel (AllowedIPs 0.0.0.0/0), and /proc/sys is
     // read-only inside a container, so compose sets it instead
     ...(c.type === "wireguard" ? ["net.ipv4.conf.all.src_valid_mark=1"] : []),
-    // node-terminal's shells may ping without raw sockets (podman gives none)
-    ...(c.terminalPort ? ["net.ipv4.ping_group_range=0 2147483647"] : []),
+    // node-terminal's shells (uid/gid 1000) may ping without raw sockets. Only that gid:
+    // rootless podman maps a few groups into the container, and a range reaching past
+    // them ("0 2147483647") makes the kernel refuse the write (EINVAL), so crun cannot
+    // start the container at all
+    ...(c.terminalPort ? ["net.ipv4.ping_group_range=1000 1000"] : []),
   ];
   const block = `  ${c.name}:
     build:

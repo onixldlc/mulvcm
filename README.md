@@ -592,7 +592,8 @@ flipped.
 - Each connector Dockerfile copies the static binary out of node-terminal's image, adds
   `openssh-client`, `lrzsz` and `less`, and creates a `terminal` user (uid 1000).
 - Each compose service publishes the port on `127.0.0.1` only and sets
-  `net.ipv4.ping_group_range` so `ping` works in the shells.
+  `net.ipv4.ping_group_range=1000 1000` so `ping` works in the shells (that gid only:
+  a wider range is refused by rootless podman, whose containers then fail to start).
 - The agent runs node-terminal as that user (never root). The token goes in through
   `NODE_TERMINAL_TOKEN`, not the command line, and `--allow-origin` limits it to the
   web-terminal page.
