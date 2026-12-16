@@ -701,6 +701,26 @@ changes reach a container on its next **Start**, which rebuilds it.
 | `WEB_TERMINAL_PORT` | `8443` (published on `127.0.0.1`) |
 | `WEB_TERMINAL_URL` | `https://localhost:<port>/` — where the browser opens it; also the only origin node-terminals accept |
 
+### TCP/UDP through the VPN (nginx stream)
+
+`connector/<name>/nginx/*.conf` is loaded inside `http { }`, so a `stream { }` block there
+fails (`"stream" directive is not allowed here` / `unknown directive "stream"`). TCP and
+UDP proxies go in `connector/<name>/nginx/stream/*.conf` instead: bare `server { }`
+blocks, which the image includes in a top-level `stream { }` (`libnginx-mod-stream`).
+Saving one reloads nginx like any other conf. Example, ssh to a host behind the VPN:
+
+```nginx
+# nginx/stream/ssh.conf
+server {
+    listen 2222;
+    proxy_pass 10.0.137.10:22;
+    proxy_timeout 1h;
+}
+```
+
+plus `127.0.0.1:2222:2222` in the connection's Ports, then `ssh -p 2222 user@127.0.0.1`.
+Connectors built before this need a rebuild (`compose up -d --build <name>`).
+
 ## Proxies tab (nginx sidecars)
 
 Found automatically: any container whose image contains `nginx` (or labelled

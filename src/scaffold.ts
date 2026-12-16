@@ -164,12 +164,15 @@ FROM docker.io/library/debian:12-slim
 # or curl to 127.0.0.1), never over a network, which would join it to every VPN
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends \\
-      ${c.packages} nginx iproute2 iputils-ping dnsutils procps curl ca-certificates tini${TERMINALS ? " openssh-client lrzsz less" : ""} \\
+      ${c.packages} nginx libnginx-mod-stream iproute2 iputils-ping dnsutils procps curl ca-certificates tini${TERMINALS ? " openssh-client lrzsz less" : ""} \\
  && rm -rf /var/lib/apt/lists/*
 ${PROXY_TUN ? "COPY --from=microsocks /usr/local/bin/microsocks /usr/local/bin/microsocks\n" : ""}COPY --from=gotp /out/quick-gotp /usr/local/bin/quick-gotp
 COPY --from=agent /app/agent/mulvcm-agent /usr/local/bin/mulvcm-agent
 ${TERMINALS ? terminalStage() : ""}# nginx/default.conf (mounted on conf.d) is the default server, not Debian's site
 RUN rm -f /etc/nginx/sites-enabled/default
+# nginx/stream/*.conf: TCP/UDP proxies (ssh, databases…), server { } blocks only; loaded
+# at nginx.conf's top level, outside http { }, where conf.d/*.conf cannot reach
+RUN printf '\\nstream {\\n    include /etc/nginx/conf.d/stream/*.conf;\\n}\\n' >> /etc/nginx/nginx.conf
 COPY Docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 ${PROXY_TUN ? `EXPOSE ${AGENT_PORT}\n` : ""}ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
@@ -542,6 +545,7 @@ async function writeTemplates(name: string, container: string, type: VpnType): P
   // template); edited or deleted, it is left alone for good
   const fresh = !(await fs.stat(`${abs}/nginx`).catch(() => null));
   await mkdirOwned(`${abs}/nginx`);
+  await mkdirOwned(`${abs}/nginx/stream`);
   const current = await fs.readFile(`${abs}/nginx/default.conf`).catch(() => null);
   if (fresh || (current && isStockDefault(current))) {
     if (!current || !current.equals(Buffer.from(NGINX_DEFAULT))) await writeText(`${dir}/nginx/default.conf`, NGINX_DEFAULT);

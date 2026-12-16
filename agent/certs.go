@@ -250,6 +250,9 @@ func writeCertMap(file, liveDir string, sites map[string][]string) error {
 // confSignature changes whenever a *.conf in dir is added, removed or written.
 func confSignature(dir string) string {
 	files, _ := filepath.Glob(filepath.Join(dir, "*.conf"))
+	// stream/*.conf: the TCP/UDP proxies, loaded outside http { }
+	more, _ := filepath.Glob(filepath.Join(dir, "stream", "*.conf"))
+	files = append(files, more...)
 	sort.Strings(files)
 	var b strings.Builder
 	for _, f := range files {
